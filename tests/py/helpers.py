@@ -4,7 +4,7 @@ import os
 import pathlib
 import subprocess
 
-from sgr import snapio, synth, xplace_worker
+from sgr import snapio, synth, trace_check, xplace_worker
 
 SGR = pathlib.Path(__file__).resolve().parents[2]
 ROOT = SGR.parent
@@ -67,3 +67,30 @@ def bench_command(dump, out, gpu=SGR_GPU, **opts):
     for key, value in dict(gpu=gpu, **opts).items():
         command += ["--" + key, str(value)]
     return command + ["--out", str(out)]
+
+
+STEP_EXTRA = ("net", "A_bbox", "D_in_bbox", "D_out_bbox", "ties", "via_edges_checked",
+              "batch_unfinished")
+NET_COLUMNS = ("run_id,design,rr,batch,net,lx,ly,ux,uy,elx,ely,eux,euy,terms,attachments,"
+               "finish_attach,retries,stalled").split(",")
+
+
+def write_trace_csv(path, columns, rows):
+    """A CSV with `columns`; each row is a dict, and a column it lacks is NA."""
+    lines = [",".join(columns)] + [",".join(str(row.get(c, "NA")) for c in columns) for row in rows]
+    pathlib.Path(path).write_text("".join(line + "\n" for line in lines))
+
+
+def fake_run(tmp_path, design="ispd19_test3", steps=(), batches=(), nets=(), summary=(),
+             status="ok", name="run"):
+    """A run directory as sgr.run_matrix leaves it; without rows the CSVs are header-only."""
+    out = pathlib.Path(tmp_path) / name
+    out.mkdir()
+    write_trace_csv(out / "steps.csv", [*trace_check.STEP_COLUMNS, *STEP_EXTRA], steps)
+    write_trace_csv(out / "batches.csv", [*trace_check.BATCH_COLUMNS, "dram_read_dense_B",
+                                          "dram_write_dense_B"], batches)
+    write_trace_csv(out / "nets.csv", NET_COLUMNS, nets)
+    (out / "summary.json").write_text(json.dumps({"design": design, **dict(summary)}))
+    if status is not None:
+        (out / "status.json").write_text(json.dumps({"status": status}))
+    return str(out)

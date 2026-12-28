@@ -77,6 +77,17 @@ def read_container(path):
     return magic, sections
 
 
+def read_meta(path):
+    """The meta section of a container that starts with one, without reading the arrays."""
+    with open(path, "rb") as f:
+        f.seek(8)  # the magic
+        head = f.read(_HEADER.size)
+        if len(head) < _HEADER.size or _HEADER.unpack(head)[0].rstrip(b"\0") != b"meta":
+            raise ValueError(f"{path}: the first section is not 'meta'")
+        text = f.read(_HEADER.unpack(head)[1]).decode()
+    return dict(line.split("=", 1) for line in text.splitlines())
+
+
 def _format(kind, value):
     if kind == "str":
         return value
