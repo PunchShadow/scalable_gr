@@ -502,6 +502,18 @@ def test_collect_maps_the_columns(sandbox, monkeypatch):
     assert list(ss) == collect.COLUMNS
 
 
+def test_collect_has_the_median_and_range_of_rr_s(sandbox, monkeypatch):
+    times = {1: 7.0, 2: 2.0, 3: 3.0}
+    stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "rr_s": times[c.rep]})
+    assert matrix(repeats="3") == 0
+    assert matrix(routers="full", modes="trace") == 0  # no timed run
+    _, rows, _ = table(sandbox)
+    names = ["rr_s_median", "rr_s_min", "rr_s_max"]
+    assert collect.COLUMNS[-3:] == names
+    assert [float(rows["ss"][name]) for name in names] == [3.0, 2.0, 7.0]
+    assert [rows["full"][name] for name in names] == ["", "", ""]
+
+
 def test_collect_flags_nondeterminism(sandbox, monkeypatch):
     stub_router(monkeypatch, good_report)
     assert matrix(routers="ss,gamer", repeats="2") == 0

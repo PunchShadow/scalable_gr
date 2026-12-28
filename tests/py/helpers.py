@@ -1,10 +1,11 @@
 """Shared constants for the Python tests."""
+import csv
 import json
 import os
 import pathlib
 import subprocess
 
-from sgr import snapio, synth, trace_check, xplace_worker
+from sgr import analyze, collect, snapio, synth, trace_check, xplace_worker
 
 SGR = pathlib.Path(__file__).resolve().parents[2]
 ROOT = SGR.parent
@@ -94,3 +95,73 @@ def fake_run(tmp_path, design="ispd19_test3", steps=(), batches=(), nets=(), sum
     if status is not None:
         (out / "status.json").write_text(json.dumps({"status": status}))
     return str(out)
+
+
+FIXTURE_FLOW = dict(t_parse=1.0, t_grdb=1.0, t_run_ggr=18.0)  # GAMER's whole flow takes 20 s
+# rr_s of the first timed run, maze_s, and the columns of comparison.csv that differ by router
+FIXTURE_ROUTERS = {
+    "gamer": (10.0, 9.0, dict(score=2000.0, score_excl_pin=1000.0, launches_total=4000,
+                              batches=50, max_batch=100, peak_gpu_mb=800.0, nets_rerouted=200)),
+    "ss": (5.0, 4.0, dict(score=1900.0, score_excl_pin=900.0, launches_total=400, batches=40,
+                          max_batch=300, peak_gpu_mb=200.0, nets_rerouted=200)),
+    "full": (4.0, 3.0, dict(score=1800.0, score_excl_pin=800.0, launches_total=300, batches=44,
+                            max_batch=240, peak_gpu_mb=200.0, nets_rerouted=150)),
+}
+
+
+def make_fixture_runs(tmp_path, designs, routers, init="weak", repeats=5, columns=None):
+    """A tag directory as run_matrix, collect and analyze leave it; returns its path.
+
+    Timed run K of a router takes K - 1 seconds longer than the first one. `columns` limits
+    the columns of comparison.csv.
+    """
+    tag = pathlib.Path(tmp_path) / "runs" / "final"
+    rows = []
+    for design in designs:
+        for router in routers:
+            directory = tag / design / init / router
+            directory.mkdir(parents=True)
+            rr, maze, values = FIXTURE_ROUTERS.get(router, FIXTURE_ROUTERS["ss"])
+            _fixture_run(directory, design, router, "trace_1", rr, maze)
+            for k in range(repeats):
+                _fixture_run(directory, design, router, f"timed_{k + 1}", rr + k, maze + k)
+            rows.append(dict(
+                dict(design=design, init=init, router=router, n_timed=repeats, gr_wl=100.0,
+                     vias=50, ovfl_nets=7, overflow_sum=1.5, est_shorts=0.5, disconnected_nets=0,
+                     vias_in_pin=5, nondeterministic=0, attachments=300,
+                     rr_s_mean=rr + (repeats - 1) / 2, rr_s_median=rr + (repeats - 1) / 2,
+                     rr_s_min=rr, rr_s_max=rr + repeats - 1), **values))
+    with open(tag / "comparison.csv", "w", newline="") as f:
+        writer = csv.DictWriter(f, columns or collect.COLUMNS, extrasaction="ignore",
+                                lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    return tag
+
+
+def _fixture_run(parent, design, router, name, rr, maze):
+    """One analysed run: a batch of two nets on a 12 x 10 grid with L=5."""
+    gamer, trace = router == "gamer", name.startswith("trace")
+    boxes = [dict(elx=0, ely=0, eux=3, euy=2), dict(elx=5, ely=5, eux=6, euy=9)]
+    steps, nets = [], []
+    for attach, area in enumerate((44, 20)):
+        extra = dict(A=240, A_bbox=area, D_in_bbox=5, net=7, batch_unfinished=2 - attach) \
+            if gamer else dict(A=area)
+        steps.append(dict(rr=1, batch=0, attach=attach, round=1, axis="H", cost_version=0, V=240,
+                          L=240, X=240, D=10, unfinished_nets=2 - attach, ready_tasks=1,
+                          step_us=30.0 - 20 * attach, **extra))
+        nets.append(dict(rr=1, batch=0, net=attach, attachments=attach + 1, finish_attach=attach,
+                         **({} if gamer else boxes[attach])))
+    batches = [dict(rr=1, batch=0, wall_us=100.0, attachments=3, nets=2, peak_alloc_B=64,
+                    list_us=20.0)]
+    summary = (dict(FIXTURE_FLOW, layers=5, grid_x=12, grid_y=10, iter_sec=[1.0, rr],
+                    mr_sec=[maze], ripup_sec=[0.1], batch_gen_sec=[0.1],
+                    max_route_len_per_pin=43) if gamer else
+               dict(L=5, X=12, Y=10, m1dir=0, variant=router, mode=name.split("_")[0], rr_s=rr,
+                    maze_s=maze, ripup_s=0.1, boundary_s=0.1, batching_s=0.1))
+    out = pathlib.Path(fake_run(parent, design, steps, batches, nets, summary, name=name))
+    if not trace:
+        for file in ("steps.csv", "batches.csv", "nets.csv") if gamer else ("steps.csv",):
+            (out / file).unlink()
+    if name in ("trace_1", "timed_1"):
+        analyze.analyze_run(out, allow_holdout=True)

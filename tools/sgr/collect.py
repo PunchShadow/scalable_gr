@@ -6,7 +6,8 @@ Only runs whose status.json says ok count; the others are named on stderr. Quali
 from eval.json, which the evaluator wrote, times and counts from the router's summary.json of
 the timed runs, the dram columns from that of the trace run. A column that does not apply or
 has no run is empty. rr_s is the time of the maze iterations; rr_s_std is the sample standard
-deviation (0 for one run); peak_gpu_mb is the largest of the runs, in MiB.
+deviation (0 for one run), and rr_s_median, rr_s_min and rr_s_max are over the same timed
+runs; peak_gpu_mb is the largest of the runs, in MiB.
 
 Timed runs of a scalable-gr variant must agree in eval.json, nets_rerouted, batches,
 max_batch, launches_total and the solution file; otherwise the nondeterministic column
@@ -30,7 +31,8 @@ DRAM = ["dram_read_B", "dram_write_B", "dram_read_dense_B", "dram_write_dense_B"
 IN_PIN = ["vias_in_pin", "score_excl_pin"]
 COLUMNS = (["design", "init", "router", "n_timed", *QUALITY, "rr_s_mean", "rr_s_std", *COUNTS[:3],
             "peak_gpu_mb", "launches_total", "nondeterministic", *IN_PIN,
-            *[f"{name}_mean" for name in STAGES], "attachments", *DRAM, "trace_wall_s"])
+            *[f"{name}_mean" for name in STAGES], "attachments", *DRAM, "trace_wall_s",
+            "rr_s_median", "rr_s_min", "rr_s_max"])
 
 
 def _json(path):
@@ -78,6 +80,8 @@ def row(design, init, router, directory):
         times = [run["values"]["rr_s"] for run in timed]
         result["rr_s_mean"] = statistics.fmean(times)
         result["rr_s_std"] = statistics.stdev(times) if len(times) > 1 else 0.0
+        result.update(rr_s_median=statistics.median(times), rr_s_min=min(times),
+                      rr_s_max=max(times))
         result["peak_gpu_mb"] = max(run["values"]["peak_gpu_mb"] for run in timed)
     for name in STAGES:
         result[f"{name}_mean"] = _mean([run["values"].get(name) for run in timed])
