@@ -7,6 +7,7 @@ namespace sgr {
 // Each returns the exit code; errors are thrown.
 int runCheck(const Args& args);
 int runCostDump(const Args& args);
+int runRipupCheck(const Args& args);
 int runRoute(const Args& args);
 
 }  // namespace sgr

@@ -21,7 +21,7 @@ struct RouterOptions {
     int rrrIters = 1;
     int rounds = 5;
     int batchCap = 0;  // most tasks in a batch, 0 for no limit
-    std::string batchOrder = "reverse";  // of creation, or "forward"
+    std::string batchOrder = "forward";  // as created, or "reverse"
     std::string mode = "timed";
     int gpu = 0;
     std::string outDir;  // not used by runRouter

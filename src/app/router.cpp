@@ -15,6 +15,7 @@
 #include "stages/batching.h"
 #include "stages/boundary.h"
 #include "stages/ripup.h"
+#include "stages/sr.h"
 
 namespace sgr {
 namespace {
@@ -49,6 +50,19 @@ int paddingOf(const std::string& boundary) {
     return k;
 }
 
+// The engine rejects a batch only if this program has built it wrongly, so its logic
+// errors (std::invalid_argument is one) are internal here. Errors of CUDA pass through.
+template <class Call>
+auto engineCall(Call call) {
+    try {
+        return call();
+    } catch (const InternalError&) {
+        throw;
+    } catch (const std::logic_error& error) {
+        throw InternalError(error.what());
+    }
+}
+
 int64_t overflowCount(const State& state) {
     const std::vector<char> overflow = overflowNets(state);
     return std::count(overflow.begin(), overflow.end(), 1);
@@ -66,7 +80,8 @@ public:
         RipupResult rip;
         {
             const Timer timer(sum_.ripup_s);
-            rip = ripupNetLevel(state_);
+            rip = options_.ripup == "edge" ? ripupEdgeLevel(state_, SrParams{})
+                                            : ripupNetLevel(state_);
         }
         sum_.nets_rerouted += static_cast<int64_t>(rip.tasks.size());
         sum_.wire_edges_ripped += rip.rippedWireEdges;
@@ -74,12 +89,13 @@ public:
         rerouted_.clear();
         failed_.clear();
         for (const RerouteTask& task : rip.tasks) rerouted_.push_back(task.net);
+        // also without tasks: the edge-level pass may cut a loop and leave the net connected
+        engine_.uploadDemand(state_.demand);
         if (rip.tasks.empty()) return;
         {
             const Timer timer(sum_.boundary_s);
             applyFixedPad(rip.tasks, g, paddingOf(options_.boundary));
         }
-        engine_.uploadDemand(state_.demand);
 
         std::vector<RerouteTask> queue = std::move(rip.tasks);
         while (!queue.empty()) {
@@ -87,7 +103,7 @@ public:
             {
                 const Timer timer(sum_.batching_s);
                 batches = makeBatches(queue, g, options_.batchCap);
-                // as in GGR the last batch, which has the smallest boxes, goes first
+                // the last batch, which has the smallest boxes, goes first, as in GGR
                 if (options_.batchOrder == "reverse") std::reverse(batches.begin(), batches.end());
             }
             const Timer timer(sum_.maze_s);
@@ -136,16 +152,17 @@ private:
         const std::vector<const RerouteTask*> batch(tasks.begin(), tasks.end());
         if (options_.onBatch) options_.onBatch(batch);
         engine_.computeCosts(params);
-        engine_.beginBatch(batch);
+        engineCall([&] { engine_.beginBatch(batch); });
         engine_.sampleMemory();
         ++sum_.batches;
         sum_.max_batch = std::max(sum_.max_batch, static_cast<int64_t>(tasks.size()));
 
         std::vector<cell_t> wireCells, viaCells;  // whose demand changes
         std::vector<StepStat> stats;              // trace mode collects them, nothing reads them yet
+        const bool trace = options_.mode == "trace";
         while (!engine_.batchDone())
             for (const AttachOutcome& outcome :
-                 engine_.attachStep(options_.mode == "trace" ? &stats : nullptr)) {
+                 engineCall([&] { return engine_.attachStep(trace ? &stats : nullptr); })) {
                 if (outcome.stalled) continue;
                 ++sum_.attachments;
                 const NetRoute added = ref::pathToRoute(state_.snap.grid, outcome.path);
@@ -205,8 +222,8 @@ std::string quoted(const std::string& text) {
 }  // namespace
 
 void checkOptions(const RouterOptions& options) {
-    if (options.ripup == "edge") notAvailable("--ripup edge");
-    if (options.ripup != "net") throw std::invalid_argument("--ripup must be net or edge");
+    if (options.ripup != "net" && options.ripup != "edge")
+        throw std::invalid_argument("--ripup must be net or edge");
     if (options.boundary == "anbe") notAvailable("--boundary anbe");
     paddingOf(options.boundary);
     if (options.mode != "timed" && options.mode != "trace")
@@ -215,7 +232,7 @@ void checkOptions(const RouterOptions& options) {
     if (options.rounds < 1) throw std::invalid_argument("--rounds must be at least 1");
     if (options.batchCap < 0) throw std::invalid_argument("--batch-cap must be at least 0");
     if (options.batchOrder != "reverse" && options.batchOrder != "forward")
-        throw std::invalid_argument("--batch-order must be reverse or forward");
+        throw std::invalid_argument("--batch-order must be forward or reverse");
     if (!options.anbeParams.empty()) notAvailable("--anbe-params");
     if (!options.dumpBatches.empty()) notAvailable("--dump-batch");
 }

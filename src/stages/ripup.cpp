@@ -13,18 +13,6 @@ void sortUnique(std::vector<cell_t>& cells) {
     cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
 }
 
-// The overflow on the distinct wire edges of the route.
-float wireExcess(const State& state, const NetRoute& route) {
-    std::vector<cell_t> edges;
-    for (std::size_t i = 0; i < route.wires.size(); i += 2)
-        for (int k = 0; k < route.wires[i + 1]; ++k) edges.push_back(route.wires[i] + k);
-    sortUnique(edges);
-    float excess = 0;
-    for (cell_t e : edges)
-        excess += std::max(0.0f, wireDemand(state.snap, state.demand, e) - state.snap.capacity[e]);
-    return excess;
-}
-
 Box boundingBox(const Grid& g, const std::vector<Terminal>& terms) {
     Box box{g.X, g.Y, -1, -1};
     for (const Terminal& term : terms)
@@ -38,6 +26,17 @@ Box boundingBox(const Grid& g, const std::vector<Terminal>& terms) {
 }
 
 }  // namespace
+
+float wireExcess(const State& state, const NetRoute& route) {
+    std::vector<cell_t> edges;
+    for (std::size_t i = 0; i < route.wires.size(); i += 2)
+        for (int k = 0; k < route.wires[i + 1]; ++k) edges.push_back(route.wires[i] + k);
+    sortUnique(edges);
+    float excess = 0;
+    for (cell_t e : edges)
+        excess += std::max(0.0f, wireDemand(state.snap, state.demand, e) - state.snap.capacity[e]);
+    return excess;
+}
 
 RipupResult ripupNetLevel(State& state) {
     const std::vector<char> overflow = overflowNets(state);

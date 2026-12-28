@@ -31,6 +31,9 @@ struct RipupResult {
     int64_t rippedWireEdges = 0, rippedVias = 0;
 };
 
+// The overflow on the distinct wire edges of the route, under the state's demand.
+float wireExcess(const State& state, const NetRoute& route);
+
 // Removes the whole route of every overflowNets() net that is not noroute. The
 // terminals are the pins in their original order and ebox is box.
 RipupResult ripupNetLevel(State& state);

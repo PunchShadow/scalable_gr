@@ -19,11 +19,12 @@ constexpr Command COMMANDS[] = {
     {"check", "--snapshot S [--solution SOL] [--out J.json]", sgr::runCheck},
     {"cost-dump", "--snapshot S --ripup net --iter I [--rrr-iters R] [--gpu G] --out F",
      sgr::runCostDump},
+    {"ripup-check", "--snapshot S [--ripup edge|net]", sgr::runRipupCheck},
     {"route",
      "--snapshot S --out DIR [--ripup net|edge] [--boundary pad=K|anbe] [--rrr-iters 1]\n"
      "      [--rounds 5] [--mode timed|trace] [--gpu 0] [--run-id ID] [--variant NAME]\n"
      "      [--anbe-params F] [--dump-batch RR:B,...]\n"
-     "      [--batch-cap 0] [--batch-order reverse|forward]",
+     "      [--batch-cap 0] [--batch-order forward|reverse]",
      sgr::runRoute},
 };
 

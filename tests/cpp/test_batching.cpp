@@ -123,7 +123,10 @@ TEST_CASE("capped batching matches the naive rule on random boxes") {
                               randomBoxes(2000, 600, 12, 4)}) {
         std::vector<RerouteTask> tasks = boxTasks(boxes);
         std::size_t exclusive = 0;
-        for (std::size_t i = 0; i < tasks.size(); i += 401) tasks[i].exclusive = ++exclusive;
+        for (std::size_t i = 0; i < tasks.size(); i += 401) {
+            tasks[i].exclusive = true;
+            ++exclusive;
+        }
         const Batches batches = makeBatches(tasks, square(600), cap);
         REQUIRE(batches == naiveCapped(tasks, cap));
         REQUIRE(validBatches(tasks, batches));

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -428,7 +429,7 @@ TEST_CASE("SS routes S1 to a connected, consistent solution") {
     REQUIRE(s.nets_rerouted == 4);
     REQUIRE(s.failed_nets == 0);
     REQUIRE(s.batch_cap == 0);
-    REQUIRE(s.batch_order == "reverse");
+    REQUIRE(s.batch_order == "forward");
     requireRouted(st);
     REQUIRE(st.nets[3].route.wires == stateFromS1().nets[3].route.wires);  // not ripped up
     REQUIRE(st.nets[3].route.vias == stateFromS1().nets[3].route.vias);
@@ -456,9 +457,37 @@ TEST_CASE("SS routes S1 to a connected, consistent solution") {
     REQUIRE(s.ripup_s + s.boundary_s + s.batching_s + s.maze_s <= s.rr_s);
 }
 
+TEST_CASE("edge-level rip-up routes S1 to a connected, consistent solution") {
+    State st = stateFromS1();
+    const RouterSummary s = runRouter(st, opts("edge", "pad=0"));
+    REQUIRE(s.ripup == "edge");
+    REQUIRE(s.nets_rerouted == 3);
+    REQUIRE(s.failed_nets == 0);
+    REQUIRE(s.wire_edges_ripped < 26);
+    requireRouted(st);
+    REQUIRE(st.nets[1].route.wires == stateFromS1().nets[1].route.wires);  // spared
+}
+
+TEST_CASE("edge-level rip-up that leaves nothing to reroute") {
+    // a net with a loop, one side of which overflows
+    State st = unroutedState({{{1, 4}, {9, 4}}});
+    const Grid& g = st.snap.grid;
+    st.nets[0].route.wires = {g.idx(2, 1, 4), 8, g.idx(1, 3, 4), 2,
+                              g.idx(1, 7, 4), 2, g.idx(2, 3, 6), 4};
+    st.nets[0].route.vias = {g.idx(0, 1, 4), g.idx(1, 1, 4), g.idx(0, 9, 4), g.idx(1, 9, 4),
+                             g.idx(1, 3, 4), g.idx(1, 7, 4), g.idx(1, 3, 6), g.idx(1, 7, 6)};
+    st.demand = rebuildDemand(st);
+    st.snap.capacity[g.idx(2, 5, 4)] = 0.5f;
+    const RouterSummary s = runRouter(st, opts("edge", "pad=0"));  // the self-check passes
+    REQUIRE(s.wire_edges_ripped == 4);
+    REQUIRE(s.nets_rerouted == 0);
+    REQUIRE(s.batches == 0);
+    requireRouted(st);
+}
+
 TEST_CASE("deterministic, and the same in trace mode") {
     State first = stateFromS1(), second = stateFromS1(), traced = stateFromS1();
-    RouterOptions o = opts("net", "pad=1");
+    RouterOptions o = opts(GENERATE("net", "edge"), "pad=1");
     o.rrrIters = 3;
     runRouter(first, o);
     runRouter(second, o);
@@ -600,11 +629,66 @@ TEST_CASE("the self-check runs after every iteration") {
     };
     REQUIRE_THROWS_WITH(runRouter(st, o), Catch::Contains("self-check after iteration 1"));
 
+    // during the second, which begins when a net comes back that is not a retry
+    State full = stateFromS1();
+    for (float& c : full.snap.capacity) c = std::min(c, 0.5f);  // every net overflows
+    std::set<int> seen;
+    bool second = false;
+    o.onBatch = [&](const std::vector<const RerouteTask*>& tasks) {
+        for (const RerouteTask* t : tasks) {
+            if (t->retries > 0 || seen.insert(t->net).second || second) continue;
+            second = true;
+            ++full.demand.wires[full.snap.grid.idx(3, 5, 5)];
+        }
+    };
+    REQUIRE_THROWS_WITH(runRouter(full, o), Catch::Contains("self-check after iteration 2"));
+
     State good = stateFromS1();
     batches = 0;
     o.onBatch = [&](const std::vector<const RerouteTask*>&) { ++batches; };
     const RouterSummary s = runRouter(good, o);
     REQUIRE(batches == s.batches);
+}
+
+TEST_CASE("the self-check finds nets that are neither connected nor failed") {
+    // Nets 0 and 1 are routed in batches of their own. Swapping their routes afterwards
+    // leaves the demand as it is, but neither reaches its pins any more.
+    State st = stateFromS1();
+    RouterOptions o = opts("net", "pad=0");
+    o.batchCap = 1;
+    o.batchOrder = "reverse";  // small boxes first: others follow nets 0 and 1
+    std::set<int> before;  // nets of the earlier batches
+    bool swapped = false;
+    o.onBatch = [&](const std::vector<const RerouteTask*>& tasks) {
+        if (!swapped && before.count(0) && before.count(1)) {
+            std::swap(st.nets[0].route, st.nets[1].route);
+            swapped = true;
+        }
+        for (const RerouteTask* t : tasks) before.insert(t->net);
+    };
+    std::string message;
+    try {
+        runRouter(st, o);
+    } catch (const InternalError& error) {
+        message = error.what();
+    }
+    REQUIRE_THAT(message, Catch::Contains("neither connected nor failed"));
+    REQUIRE(swapped);
+}
+
+TEST_CASE("a batch the engine rejects is an internal error") {
+    // the tasks are the router's own, which are not const
+    const auto breakTask = [](void (*change)(RerouteTask&)) {
+        State st = stateFromS1();
+        RouterOptions o = opts("net", "pad=0");
+        o.onBatch = [&](const std::vector<const RerouteTask*>& tasks) {
+            change(const_cast<RerouteTask&>(*tasks.front()));
+        };
+        REQUIRE_THROWS_AS(runRouter(st, o), InternalError);
+    };
+    breakTask([](RerouteTask& t) { t.ebox.ux = 1000; });     // out of the layout
+    breakTask([](RerouteTask& t) { t.ebox.ux = t.ebox.lx; });  // a terminal outside
+    breakTask([](RerouteTask& t) { t.terms.clear(); });
 }
 
 TEST_CASE("router options are checked") {
@@ -613,7 +697,6 @@ TEST_CASE("router options are checked") {
         REQUIRE_THROWS_WITH(runRouter(st, o), Catch::Contains(message));
         requireSameRoutes(st, stateFromS1());
     };
-    fails(opts("edge", "pad=0"), "--ripup edge is not available in this build yet");
     fails(opts("net", "anbe"), "--boundary anbe is not available in this build yet");
     fails(opts("all", "pad=0"), "--ripup must be");
     for (const char* boundary : {"pad", "pad=", "pad=-1", "pad=1x", "", "box"})

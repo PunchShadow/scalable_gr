@@ -35,7 +35,7 @@ def test_route_cli_on_s1(tmp_path):
     assert (summary["run_id"], summary["variant"], summary["init"]) == ('a "b"', "ss", "synth")
     assert (summary["ripup"], summary["boundary"], summary["mode"]) == ("net", "pad=0", "timed")
     assert (summary["rrr_iters"], summary["rounds"], summary["gpu"]) == (1, 5, SGR_GPU)
-    assert (summary["batch_cap"], summary["batch_order"]) == (0, "reverse")
+    assert (summary["batch_cap"], summary["batch_order"]) == (0, "forward")
     assert summary["launches_total"] == sum(summary["launches"].values()) > 0
     assert len(summary["snapshot_hash"]) == 16 and int(summary["snapshot_hash"], 16) > 0
     # the router and the evaluator agree on what is left
@@ -44,13 +44,37 @@ def test_route_cli_on_s1(tmp_path):
 
 def test_batch_switches_on_s1(tmp_path):
     path = s1_snap(tmp_path)
-    out = run_route(path, tmp_path / "o", batch_cap=3, batch_order="forward")
+    out = run_route(path, tmp_path / "o", batch_cap=3, batch_order="reverse")
     summary = out["summary"]
-    assert (summary["batch_cap"], summary["batch_order"]) == (3, "forward")
+    assert (summary["batch_cap"], summary["batch_order"]) == (3, "reverse")
     assert summary["max_batch"] <= 3
     assert out["check"]["disconnected"] == []
     one = run_route(path, tmp_path / "one", batch_cap=1)["summary"]
     assert one["max_batch"] == 1 and one["batches"] == 4
+
+
+def test_edge_level_ripup_on_s1(tmp_path):
+    path = s1_snap(tmp_path)
+    out = run_route(path, tmp_path / "o", ripup="edge", variant="ss_sr")
+    summary = out["summary"]
+    assert set(summary) == SUMMARY_KEYS
+    assert (summary["ripup"], summary["variant"]) == ("edge", "ss_sr")
+    assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
+    assert summary["nets_rerouted"] == 3 and 0 < summary["wire_edges_ripped"] < 26
+
+
+def ripup_check(snapshot, level):
+    command = [str(CHECK_BIN), "ripup-check", "--snapshot", str(snapshot), "--ripup", level]
+    return json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
+
+
+def test_ripup_check_on_s1(tmp_path):
+    path = s1_snap(tmp_path)
+    net, edge = (ripup_check(path, level) for level in ("net", "edge"))
+    assert net["demand_matches_routes"] and edge["demand_matches_routes"]
+    assert (net["tasks"], net["terminals"]) == (4, 9)
+    assert (net["wire_edges_ripped"], net["vias_ripped"]) == (26, 14)
+    assert (edge["tasks"], edge["terminals"]) == (3, 7)
 
 
 def test_trace_mode_gives_the_same_solution(tmp_path):
@@ -69,7 +93,6 @@ def test_route_cli_usage_error(tmp_path):
 
 
 @pytest.mark.parametrize("option, value, message", [
-    ("--ripup", "edge", "--ripup edge is not available in this build yet"),
     ("--boundary", "anbe", "--boundary anbe is not available in this build yet"),
     ("--anbe-params", "f", "--anbe-params is not available in this build yet"),
     ("--dump-batch", "1:0,1:3", "--dump-batch is not available in this build yet"),
@@ -118,6 +141,16 @@ def test_unroutable_net_gives_exit_code_3(tmp_path):
     summary = json.loads((out / "summary.json").read_text())
     assert summary["failed_nets"] == 1 and summary["requeued"] == 4 and summary["attachments"] == 0
     assert run_check(path, out / "solution.sol")["disconnected"] == [0]
+
+
+@pytest.mark.gpu
+def test_edge_level_ripup_on_real_design(snap_ispd18_test5_weak):
+    """The demand after the pass is that of the remaining routes, which are most of them."""
+    net, edge = (ripup_check(snap_ispd18_test5_weak, level) for level in ("net", "edge"))
+    print(f"\n{net}\n{edge}")
+    assert net["demand_matches_routes"] and edge["demand_matches_routes"]
+    assert 0 < edge["tasks"] < net["tasks"]
+    assert 0 < edge["wire_edges_ripped"] < net["wire_edges_ripped"]
 
 
 @pytest.mark.gpu

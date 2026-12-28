@@ -87,6 +87,22 @@ TEST_CASE("terminalsOf puts the largest piece first") {
     REQUIRE(t[2].cells == std::vector<cell_t>{g.idx(0, 5, 5)});
 }
 
+TEST_CASE("a pin with two access points is one terminal") {
+    State st = stateFromS1();
+    const Grid& g = st.snap.grid;
+    Net net = st.nets[5];
+    // pin 0 has one access point on the piece of route and one away from it
+    net.pins = {{g.idx(0, 6, 9), g.idx(0, 1, 2)}, {g.idx(0, 9, 3)}};
+    net.route.wires = {g.idx(2, 6, 9), 2};
+    net.route.vias = {g.idx(0, 6, 9), g.idx(1, 6, 9)};
+    const std::vector<Terminal> t = terminalsOf(g, net);
+    REQUIRE(t.size() == 2);
+    REQUIRE(t[0].cells.size() == 6);  // layers 0 and 1, three cells of wire, the other point
+    for (cell_t c : {g.idx(0, 6, 9), g.idx(0, 1, 2), g.idx(2, 8, 9)})
+        REQUIRE(std::binary_search(t[0].cells.begin(), t[0].cells.end(), c));
+    REQUIRE(t[1].cells == std::vector<cell_t>{g.idx(0, 9, 3)});
+}
+
 TEST_CASE("resetTerminals takes the pieces of the route and their box") {
     State st = stateFromS1();
     const Grid& g = st.snap.grid;
