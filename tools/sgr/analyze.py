@@ -361,8 +361,12 @@ def m06_f(steps, summary, flow_s):
             out["f_sweep_reason"] = "summary.json has no R&R time"
     if mode == "trace":
         out["note"] = ("The times of a trace run include the instrumentation: take f_maze and "
-                       "f_flow from a timed run of the same combination. An estimate of the sweep "
-                       "share of R&R is f_maze (timed) x sweep_share_of_steps (trace).")
+                       "f_flow from a timed run of the same combination. The sweep share of R&R "
+                       "is f_sweep of the trace run, measured with the instrumentation in both "
+                       "sweep_s and rr_s. f_maze (timed) x sweep_share_of_steps (trace) is only an "
+                       "upper bound of it: maze_s also holds the host work of each batch (in "
+                       "scalable-gr the path download, commit, connectivity check, owner map and "
+                       "CSV rows), which the product counts as step time.")
     return out
 
 

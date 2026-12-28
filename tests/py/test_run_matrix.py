@@ -16,7 +16,9 @@ ENSURE_SNAPSHOT = run_matrix.ensure_snapshot  # the sandbox replaces it
 PATTERN_HASH = f"{snapio.state_hash(synth.make_s1()):016x}"
 EVAL = {"design": "ispd18_test1", "router": "r", "gr_wl": 10.0, "vias": 4, "ovfl_nets": 1,
         "overflow_sum": 2.0, "est_shorts": 0.5, "score": 100.0, "disconnected_nets": 0,
-        "vias_in_pin": 2, "score_excl_pin": 92.0}
+        "vias_in_pin": 2, "score_excl_pin": 92.0, "empty_route_nets": 0}
+# what Xplace itself reports for the solution of EVAL
+XPLACE = {"gr_wl": 10.0, "gr_vias": 4, "ovfl_nets": 1, "est_shorts": 0.5}
 
 # Stands for both routers: argv = out directory, what to report as JSON.
 STUB = """
@@ -61,7 +63,7 @@ def stub_router(monkeypatch, report):
 
 def good_report(combo, length):
     if combo.router == "gamer":
-        return {"pr_state_hash": PATTERN_HASH, "route_buf_overflow": 0, "iter_sec": [9.0, 1.0, 0.5],
+        return {**XPLACE, "pr_state_hash": PATTERN_HASH, "route_buf_overflow": 0, "iter_sec": [9.0, 1.0, 0.5],
                 "mr_nets": 3, "mr_batches": 2, "max_batch": 2, "launches_total": 40,
                 "launches": {"path": 5}, "peak_gpu_bytes": 2 << 20}
     return {"rr_s": 2.0, "nets_rerouted": 3, "batches": 2, "max_batch": 2, "launches_total": 30,
@@ -509,7 +511,7 @@ def test_collect_has_the_median_and_range_of_rr_s(sandbox, monkeypatch):
     assert matrix(routers="full", modes="trace") == 0  # no timed run
     _, rows, _ = table(sandbox)
     names = ["rr_s_median", "rr_s_min", "rr_s_max"]
-    assert collect.COLUMNS[-3:] == names
+    assert collect.COLUMNS[-8:-5] == names  # before the columns of the checks
     assert [float(rows["ss"][name]) for name in names] == [3.0, 2.0, 7.0]
     assert [rows["full"][name] for name in names] == ["", "", ""]
 
@@ -544,6 +546,64 @@ def test_collect_flags_a_trace_that_differs(sandbox, monkeypatch):
     code, rows, _ = table(sandbox)
     assert code == 1 and rows["ss"]["nondeterministic"] == "!trace_differs"
     assert rows["gamer"]["nondeterministic"] == "0"
+    assert (rows["ss"]["trace_differs"], rows["gamer"]["trace_differs"]) == ("1", "1")
+    for child in run_dir(sandbox, "ss", "trace_1").iterdir():
+        child.unlink()
+    code, rows, _ = table(sandbox)  # of GAMER it is a mark, not an error
+    assert code == 0
+    assert (rows["ss"]["trace_differs"], rows["gamer"]["trace_differs"]) == ("", "1")
+
+
+def test_collect_compares_the_evaluator_with_xplace(sandbox, monkeypatch, capsys):
+    stub_router(monkeypatch, good_report)
+    assert matrix(routers="ss,gamer", modes="timed,trace", repeats="2") == 0
+    code, rows, _ = table(sandbox)
+    assert code == 0 and rows["gamer"]["trace_differs"] == "0"
+    names = ["xplace_check", "ovfl_nets_xplace", "empty_route_nets"]
+    assert [rows["gamer"][name] for name in names] == ["ok", "1", "0"]
+    assert [rows["ss"][name] for name in names] == ["", "", "0"]
+
+    # nets without any route: only the evaluator counts them; est_shorts within the tolerance
+    for run in ("timed_1", "timed_2", "trace_1"):
+        path = run_dir(sandbox, "gamer", run) / "eval.json"
+        path.write_text(json.dumps({**EVAL, "ovfl_nets": 53, "empty_route_nets": 52,
+                                    "est_shorts": 0.50001}))
+    code, rows, _ = table(sandbox)
+    assert code == 0
+    assert [rows["gamer"][name] for name in names] == ["ok", "1", "52"]
+
+    # different fields differ in two runs, one of them the trace run
+    capsys.readouterr()
+    for run, changes in (("timed_2", {"vias": 5}), ("trace_1", {"gr_wl": 10.001, "ovfl_nets": 2,
+                                                                "est_shorts": 0.51})):
+        path = run_dir(sandbox, "gamer", run) / "eval.json"
+        path.write_text(json.dumps({**EVAL, **changes}))
+    code, rows, _ = table(sandbox)
+    assert code == 1
+    assert rows["gamer"]["xplace_check"] == "mismatch: vias, gr_wl, est_shorts, ovfl_nets"
+    errors = capsys.readouterr().err.splitlines()
+    assert errors == [
+        f"collect: {run_dir(sandbox, 'gamer', 'timed_2')}: the evaluator disagrees with Xplace: "
+        "vias 5, expected 4",
+        f"collect: {run_dir(sandbox, 'gamer', 'trace_1')}: the evaluator disagrees with Xplace: "
+        "gr_wl 10.001, expected 10.0, est_shorts 0.51, expected 0.5, ovfl_nets 2, expected 1"]
+
+
+def test_collect_does_not_pass_a_value_that_xplace_lacks(sandbox, monkeypatch):
+    stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "est_shorts": None})
+    assert matrix(routers="gamer") == 0
+    code, rows, _ = table(sandbox)
+    assert code == 1 and rows["gamer"]["xplace_check"] == "mismatch: est_shorts"
+
+
+def test_collect_compares_the_peak_of_the_repetitions(sandbox, monkeypatch):
+    stub_router(monkeypatch, lambda c, n: {
+        **good_report(c, n), "peak_gpu_bytes": (3 << 20) + (c.rep if c.router == "full" else 0)})
+    assert matrix(routers="ss,full", repeats="2") == 0
+    assert matrix(routers="ss_sr") == 0  # one run has nothing to agree with
+    code, rows, _ = table(sandbox)
+    assert code == 0
+    assert [rows[name]["peak_gpu_same"] for name in ("ss", "full", "ss_sr")] == ["1", "0", ""]
 
 
 @pytest.mark.parametrize("argv", [

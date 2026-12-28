@@ -7,17 +7,26 @@ from eval.json, which the evaluator wrote, times and counts from the router's su
 the timed runs, the dram columns from that of the trace run. A column that does not apply or
 has no run is empty. rr_s is the time of the maze iterations; rr_s_std is the sample standard
 deviation (0 for one run), and rr_s_median, rr_s_min and rr_s_max are over the same timed
-runs; peak_gpu_mb is the largest of the runs, in MiB.
+runs; peak_gpu_mb is the largest of the runs, in MiB, and peak_gpu_same is 1 when all of at least
+two timed runs have the same peak, 0 when they differ.
 
 Timed runs of a scalable-gr variant must agree in eval.json, nets_rerouted, batches,
 max_batch, launches_total and the solution file; otherwise the nondeterministic column
 says !nondeterministic. A trace run whose solution file differs from that of the timed
 runs says !trace_differs. Both make the exit code 1. GAMER is measured as shipped: where
-its timed runs differ, the row has their means and nondeterministic is 1.
+its timed runs differ, the row has their means and nondeterministic is 1. The column
+trace_differs is 1 or 0 for both routers; for GAMER it is only a mark.
+
+The solution of every GAMER run, timed and trace, is also judged by Xplace itself, in
+summary.json. xplace_check is ok when the evaluator agrees in all of them: equal gr_wl and vias,
+est_shorts within the tolerance, and ovfl_nets equal to that of Xplace (ovfl_nets_xplace) plus
+empty_route_nets, because only the evaluator counts a net without any route as an overflow net.
+Otherwise it is "mismatch: <fields>" and the exit code is 1.
 """
 import argparse
 import csv
 import json
+import math
 import statistics
 import sys
 
@@ -32,11 +41,31 @@ IN_PIN = ["vias_in_pin", "score_excl_pin"]
 COLUMNS = (["design", "init", "router", "n_timed", *QUALITY, "rr_s_mean", "rr_s_std", *COUNTS[:3],
             "peak_gpu_mb", "launches_total", "nondeterministic", *IN_PIN,
             *[f"{name}_mean" for name in STAGES], "attachments", *DRAM, "trace_wall_s",
-            "rr_s_median", "rr_s_min", "rr_s_max"])
+            "rr_s_median", "rr_s_min", "rr_s_max", "xplace_check", "ovfl_nets_xplace",
+            "empty_route_nets", "peak_gpu_same", "trace_differs"])
+EST_SHORTS_TOLERANCE = dict(rel_tol=1e-4, abs_tol=1e-6)
 
 
 def _json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _xplace_mismatches(summary, result):
+    """{field: (evaluator, expected from Xplace)} where the two disagree on a GAMER solution."""
+    theirs, empty = summary.get("ovfl_nets"), result.get("empty_route_nets")
+    pairs = {"gr_wl": (result.get("gr_wl"), summary.get("gr_wl")),
+             "vias": (result.get("vias"), summary.get("gr_vias")),
+             "est_shorts": (result.get("est_shorts"), summary.get("est_shorts")),
+             "ovfl_nets": (result.get("ovfl_nets"),
+                           None if None in (theirs, empty) else theirs + empty)}
+
+    def agree(name, ours, expected):
+        if None in (ours, expected):
+            return False
+        return (math.isclose(ours, expected, **EST_SHORTS_TOLERANCE) if name == "est_shorts"
+                else ours == expected)
+
+    return {name: pair for name, pair in pairs.items() if not agree(name, *pair)}
 
 
 def _load(directory, gamer):
@@ -54,10 +83,12 @@ def _load(directory, gamer):
     else:
         values = {name: summary.get(name)
                   for name in ["rr_s", *COUNTS, "attachments", *STAGES, *DRAM]}
+    values["ovfl_nets_xplace"] = summary.get("ovfl_nets") if gamer else None
     values["peak_gpu_mb"] = summary["peak_gpu_bytes"] / 2**20
-    values.update({name: result.get(name) for name in [*QUALITY, *IN_PIN]})
+    values.update({name: result.get(name) for name in [*QUALITY, *IN_PIN, "empty_route_nets"]})
     return {"values": values, "eval": result, "sha256": status["solution_sha256"],
-            "wall_s": status["wall_s"]}
+            "wall_s": status["wall_s"],
+            "xplace_mismatches": _xplace_mismatches(summary, result) if gamer else {}}
 
 
 def _mean(values):
@@ -74,7 +105,8 @@ def row(design, init, router, directory):
     timed = [run for path in sorted(directory.glob("timed_*")) if (run := _load(path, gamer))]
     traces = [run for path in sorted(directory.glob("trace_*")) if (run := _load(path, gamer))]
     result = dict(design=design, init=init, router=router, n_timed=len(timed))
-    for name in [*QUALITY, *IN_PIN, *COUNTS, "attachments"]:
+    for name in [*QUALITY, *IN_PIN, *COUNTS, "attachments", "ovfl_nets_xplace",
+                 "empty_route_nets"]:
         result[name] = _mean([run["values"][name] for run in timed])
     if timed:
         times = [run["values"]["rr_s"] for run in timed]
@@ -82,7 +114,10 @@ def row(design, init, router, directory):
         result["rr_s_std"] = statistics.stdev(times) if len(times) > 1 else 0.0
         result.update(rr_s_median=statistics.median(times), rr_s_min=min(times),
                       rr_s_max=max(times))
-        result["peak_gpu_mb"] = max(run["values"]["peak_gpu_mb"] for run in timed)
+        peaks = [run["values"]["peak_gpu_mb"] for run in timed]
+        result["peak_gpu_mb"] = max(peaks)
+        if len(peaks) > 1:
+            result["peak_gpu_same"] = int(len(set(peaks)) == 1)
     for name in STAGES:
         result[f"{name}_mean"] = _mean([run["values"].get(name) for run in timed])
     if traces:
@@ -94,12 +129,18 @@ def row(design, init, router, directory):
         return (run["eval"], [run["values"][name] for name in COUNTS], run["sha256"])
 
     differ = any(outcome(run) != outcome(timed[0]) for run in timed[1:])
+    if timed and traces:
+        hashes = {run["sha256"] for run in timed}
+        result["trace_differs"] = int(any(run["sha256"] not in hashes for run in traces))
     if gamer:
         result["nondeterministic"] = int(differ)
+        if timed or traces:
+            fields = dict.fromkeys(name for run in [*timed, *traces]
+                                   for name in run["xplace_mismatches"])
+            result["xplace_check"] = f"mismatch: {', '.join(fields)}" if fields else "ok"
     else:
         flags = ["!nondeterministic"] if differ else []
-        hashes = {run["sha256"] for run in timed}
-        if timed and any(run["sha256"] not in hashes for run in traces):
+        if result.get("trace_differs"):
             flags.append("!trace_differs")
         result["nondeterministic"] = " ".join(flags) or 0
     return result
@@ -132,13 +173,18 @@ def main(argv=None):
         writer.writeheader()
         writer.writerows(rows)
 
+    status = 0
     for path in sorted(directories, key=_order):
         for run in sorted([*path.glob("timed_*"), *path.glob("trace_*")]):
             found = run_matrix.read_status(run).get("status", "no readable status.json")
             if found != "ok":
                 print(f"collect: {run}: {found}", file=sys.stderr)
+            elif path.name == "gamer" and (wrong := _load(run, True)["xplace_mismatches"]):
+                print(f"collect: {run}: the evaluator disagrees with Xplace: " + ", ".join(
+                    f"{name} {ours}, expected {expected}"
+                    for name, (ours, expected) in wrong.items()), file=sys.stderr)
+                status = 1
 
-    status = 0
     for entry in rows:
         name = f"{entry['design']} {entry['init']} {entry['router']}"
         if str(entry["nondeterministic"]).startswith("!"):

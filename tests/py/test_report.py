@@ -201,6 +201,20 @@ def test_f_flow_puts_the_router_into_the_flow_of_gamer(tmp_path, inputs):
     assert rows(m06, "ispd18_test5", "gamer")[0][3] == "45%"
 
 
+def test_sweep_share_of_rr_is_a_bound_and_a_measurement(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer", "full"])
+    m06 = subsection(chapter(report.build(tag, **inputs), 4), "M06")
+    header = rows(m06, "design")[0]
+    assert header[4:] == ["sweep 占逐步時間（trace）", "sweep 占 R&R 的上限（f_maze × 占逐步時間）",
+                          "sweep 占 R&R（trace 實測，分子分母都含量測負擔）"]
+    # f_maze 3 / 4, every step is a sweep; 40 us of sweeps over 4 s in the trace run
+    assert rows(m06, "ispd18_test5", "full")[0][4:] == ["100%", "75%", "0.001%"]
+    assert rows(m06, "ispd18_test5", "gamer")[0][4:] == ["100%", "90%", "NA"]
+    assert "counting kernel" in m06 and "估計是" not in m06
+    for work in ("上限", "下載路徑", "commit", "連通檢查", "owner 表", "CSV 列"):
+        assert work in m06
+
+
 def test_dense_sweep_ratio(tmp_path, inputs):
     inputs["bench"].write_text(BENCH)
     text = chapter(report.build(tmp_path / "no_tag", **inputs), 6)
@@ -333,6 +347,113 @@ def test_diagnosis_takes_gamer_from_the_tag(tmp_path, inputs):
     text = subsection(chapter(report.build(tag, **inputs), 2), "批次順序")
     row = rows(text, "ispd18_test5", "GAMER")[0]
     assert row[2] == str(tag / "comparison.csv") and "1,000" in row  # score_excl_pin
+
+
+def test_check_of_the_evaluator_against_xplace(tmp_path, inputs):
+    holdout = run_matrix.HOLDOUT[0]
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5", "ispd19_test9", holdout], ["gamer", "full"])
+    md = report.build(tag, **inputs)
+    for text in (subsection(chapter(md, 2), "品質"), subsection(chapter(md, 3), "第 2 項")):
+        assert "有值的 3 個 gamer 組合（各次 timed 與 trace 執行）全部一致。" in text
+        assert "沒有值" not in text
+    assert "完全沒有 route" not in md
+
+    edit_comparison(tag, "ispd18_test5", "gamer", xplace_check="mismatch: vias, est_shorts")
+    edit_comparison(tag, holdout, "gamer", xplace_check="")
+    edit_comparison(tag, "ispd19_test9", "gamer", ovfl_nets=59, empty_route_nets=52)
+    md = report.build(tag, **inputs)
+    quality, item = subsection(chapter(md, 2), "品質"), subsection(chapter(md, 3), "第 2 項")
+    for text in (quality, item):
+        assert ("有值的 2 個 gamer 組合（各次 timed 與 trace 執行）中，不一致的是 "
+                "ispd18_test5/weak/gamer（mismatch: vias, est_shorts）。") in text
+        assert f"沒有值：{holdout}/weak/gamer。" in text and "全部一致" not in text
+    assert rows(item, "ispd19_test9")[0] == ["ispd19_test9", "weak", "59", "7", "52", "ok"]
+    assert not rows(item, holdout)
+    assert "ispd19_test9/weak/gamer（52 條）" in quality
+    assert "所以這些列的 `ovfl_nets` 是 Xplace 的數加上這些 net" in quality
+
+
+def test_no_statement_on_the_check_without_gamer_rows(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["full"])
+    md = report.build(tag, **inputs)
+    for text in (subsection(chapter(md, 2), "品質"), subsection(chapter(md, 3), "第 2 項")):
+        assert f"缺：{tag / 'comparison.csv'}（gamer 沒有 xplace_check 的值）" in text
+        assert "一致" not in text and bare_tables(text) == []
+
+
+def test_ratios_of_overflow_leave_out_a_zero(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5", "ispd19_test9"], ["gamer", "ss", "full"])
+    edit_comparison(tag, "ispd18_test5", "ss", est_shorts=1.0, overflow_sum=3.0)
+    edit_comparison(tag, "ispd19_test9", "ss", est_shorts=0.0)
+    edit_comparison(tag, "ispd18_test5", "full", overflow_sum="")
+    edit_comparison(tag, "ispd19_test9", "full", overflow_sum="")
+    text = subsection(chapter(report.build(tag, **inputs), 2), "幾何平均")
+    header = rows(text, "設計")[0]
+    overflow, shorts = (header.index(f"{name} / gamer") for name in ("overflow_sum", "est_shorts"))
+    ss, full = rows(text, "全部", "ss")[0], rows(text, "全部", "full")[0]
+    assert ss[2] == "2" and (ss[overflow], ss[shorts]) == ("1.4142", "2.0000")
+    assert (full[overflow], full[shorts]) == ("NA", "1.0000")
+    assert "`est_shorts / gamer` 未計入 ss：ispd19_test9（" in text
+    assert "`overflow_sum / gamer` 未計入 full：ispd18_test5、ispd19_test9（" in text
+    assert "`est_shorts / gamer` 未計入 full" not in text
+
+
+def test_score_ratios_on_opposite_sides_of_1(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5", "ispd19_test9"], ["gamer", "ss", "full"])
+    assert "是否計入" not in chapter(report.build(tag, **inputs), 2)
+    edit_comparison(tag, "ispd18_test5", "ss", score_excl_pin=1001.0)
+    edit_comparison(tag, "ispd18_test5", "full", score_excl_pin=1002.0)
+    edit_comparison(tag, "ispd19_test9", "full", score=2001.0)
+    text = subsection(chapter(report.build(tag, **inputs), 2), "品質")
+    assert "`score / gamer` 小於 1 而 `score_excl_pin / gamer` 大於 1：ispd18_test5（ss, full）。" in text
+    assert "`score / gamer` 大於 1 而 `score_excl_pin / gamer` 小於 1：ispd19_test9（full）。" in text
+
+
+def test_a_trace_of_gamer_with_another_solution_is_named(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5", "ispd19_test9"], ["gamer", "full"])
+    assert "不同解答的組合" not in report.build(tag, **inputs)
+    edit_comparison(tag, "ispd19_test9", "gamer", trace_differs=1)
+    text = subsection(chapter(report.build(tag, **inputs), 2), "品質")
+    assert "得到不同解答的組合：ispd19_test9/weak/gamer。" in text
+
+
+def test_differences_between_repetitions(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer", "ss", "full"])
+    for router in ("gamer", "ss", "full"):
+        edit_comparison(tag, "ispd18_test5", router, rr_s_min=10.0, rr_s_median=10.2, rr_s_max=10.5)
+    text = subsection(chapter(report.build(tag, **inputs), 2), "執行時間")
+    assert "檢查了 3 個有 2 次以上 timed 執行的組合。" in text
+    assert "峰值不同" not in text and "超過" not in text
+    edit_comparison(tag, "ispd18_test5", "gamer", peak_gpu_same=0)
+    edit_comparison(tag, "ispd18_test5", "ss", rr_s_median=10.0, rr_s_max=10.6)
+    text = subsection(chapter(report.build(tag, **inputs), 2), "執行時間")
+    assert "各次的 GPU 記憶體峰值不同：ispd18_test5/weak/gamer。" in text
+    assert "中位數超過 5%：ispd18_test5/weak/ss（6%）。" in text
+
+
+def test_single_runs_are_not_called_repeatable(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer", "full"], repeats=1)
+    text = subsection(chapter(report.build(tag, **inputs), 2), "執行時間")
+    assert "無法檢查重複執行之間的差異" in text and "檢查了" not in text
+
+
+def test_differences_of_definition_are_beside_their_tables(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ALL)
+    md = report.build(tag, **inputs)
+    launches, peak = "gamer 的包含 pattern routing 階段", "scalable-gr 的是 R&R engine"
+    ratios = subsection(chapter(md, 3), "第 3 項")
+    for note, title in ((launches, "launch 次數"), (peak, "批次與 GPU 記憶體")):
+        for text in (subsection(chapter(md, 2), title), ratios,
+                     subsection(chapter(md, 2), "幾何平均")):
+            assert note in text
+    assert "選擇性 rip-up 從來不看的 net" in ratios
+    m = {name: subsection(chapter(md, 4), name) for name in ("M04", "M06", "M07", "M08", "M12", "M18")}
+    assert "指標文件的定義是全部步驟的時間" in m["M04"]
+    assert peak in m["M07"]
+    for name in ("M12", "M18"):
+        assert "terms − 1" in m[name] and "`valid = 1`" in m[name]
+    for name in ("M06", "M08", "M18"):
+        assert "取自 `timed_1/metrics.json` 一次執行" in m[name]
 
 
 def test_paper_comparison_and_disconnected_nets(tmp_path, inputs):

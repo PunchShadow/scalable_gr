@@ -163,8 +163,11 @@ def chapter_2(src):
         f"來源是 `{t.show(data.path)}`。除非另外註明，初始解是 `weak`，品質欄來自同一支 evaluator。",
         "### 品質（weak，對應論文 Table II）", t.comparison_table(data, weak, t.QUALITY),
         "`score` 與 `score_excl_pin`（不計 `vias_in_pin`）並列，主要指標是 `score`。",
-        t.disconnected_notes(data),
+        t.score_side_notes(data, "weak"),
+        t.disconnected_notes(data), t.xplace_notes(data), t.empty_route_notes(data),
+        t.trace_notes(data),
         "### 執行時間（weak，對應論文 Table II）", t.comparison_table(data, weak, t.TIME),
+        t.repetition_notes(data),
         "### kernel launch 次數（weak，對應論文 Table IV）",
         t.comparison_table(data, weak, t.LAUNCHES),
         "### 批次與 GPU 記憶體（weak，對應論文 Table V）",
@@ -216,6 +219,8 @@ def chapter_3(src):
         if design in DEV]) if blind else bullets([missing(src.weak_gate)]))
     return blocks(table(["項", "條件（設計 spec §9）", "判定", "依據"], rows, notes),
                   explained and blocks("說明：", bullets(explained)),
+                  "### 第 2 項的數字", t.xplace_notes(src.comparison),
+                  t.xplace_table(src.comparison),
                   "### 第 3 項的數字", t.acceptance_ratios(src.comparison),
                   "### 第 6 項的數字", gate_table,
                   "### 第 7 項的數字", _sweep_table(src.bench)[0])

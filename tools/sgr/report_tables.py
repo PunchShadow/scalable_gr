@@ -22,6 +22,18 @@ CAPPED = ["gamer", "ss", "ss_cap100", "full", "full_cap100"]
 FULL_REPEATS = 5
 MARK = "†"
 FEW = f"{MARK} 重複次數少於 {FULL_REPEATS} 次。"
+RR_SPREAD_LIMIT = 0.05  # (max - min) / median of rr_s above which a combination is named
+
+# What a column of comparison.csv covers for GAMER and for scalable-gr, where that differs
+DEFINITIONS = {
+    "launches_total": "`launches_total` 的範圍不同：gamer 的包含 pattern routing 階段，scalable-gr 的只有 "
+                      "R&R。",
+    "peak_gpu_mb": "`peak_gpu_mb` 的範圍不同：gamer 的是整個 router（每條 net 的 map 與 route 緩衝區只配置"
+                   "一次，兩個階段共用），scalable-gr 的是 R&R engine。",
+}
+RIPUP_NOTE = ("`nets_rerouted(full) / nets_rerouted(ss)`：edge-level rip-up 只考慮有 wire overflow 或連線"
+              "中斷的 net，net-level rip-up 還包括只被 via 標記為 overflow 的 net。所以比值中有一部分是選擇性 "
+              "rip-up 從來不看的 net。")
 
 # Table I (overflow nets after pattern routing) and Table II (run time in s of GAMER*, SS and
 # Ours) of the paper
@@ -253,6 +265,11 @@ SUMMARY = ["ovfl_nets", "disconnected_nets", "score", "score_excl_pin", "vias_in
            "n_timed", "nets_rerouted", "batches", "max_batch", "launches_total", "peak_gpu_mb"]
 
 
+def definition_notes(names):
+    """The notes on those of the columns `names` that do not cover the same in both routers."""
+    return [text for name, text in DEFINITIONS.items() if name in names]
+
+
 def comparison_table(comparison, keys, titles):
     """One row per (design, init, router) of `keys` that the file has."""
     rows, used = [], []
@@ -265,6 +282,8 @@ def comparison_table(comparison, keys, titles):
         used.append(row)
     names = dict.fromkeys(name for title in titles for name in COLUMNS[title][0])
     notes = comparison.gaps(keys, names)
+    if any(row["router"] == "gamer" for row in used):
+        notes += definition_notes(names)
     if RR_TITLE in titles and any(map(few, used)):
         notes.append(FEW)
     odd = [f"{r['design']}/{r['init']}/{r['router']}（{r['nondeterministic']}）" for r in used
@@ -295,6 +314,103 @@ def disconnected_notes(comparison):
     return bullets(lines)
 
 
+def _label(row):
+    return f"{row['design']}/{row['init']}/{row['router']}"
+
+
+def xplace_notes(comparison):
+    """Whether the evaluator agrees with Xplace on the solutions of GAMER, where that is known."""
+    found = {_label(row): row.get("xplace_check") for (_, _, router), row in
+             comparison.rows.items() if router == "gamer"}
+    known = {label: value for label, value in found.items() if value}
+    if not known:
+        return bullets([missing(comparison.path, "gamer 沒有 xplace_check 的值")])
+    wrong = [f"{label}（{value}）" for label, value in known.items() if value != "ok"]
+    unknown = [label for label in found if label not in known]
+    return bullets([
+        f"evaluator 與 Xplace 自己回報的數字核對：有值的 {len(known)} 個 gamer 組合（各次 timed 與 trace "
+        "執行）" + (f"中，不一致的是 {'、'.join(wrong)}。" if wrong else "全部一致。")
+        + "一致的條件是 `gr_wl` 與 `vias` 相等，`est_shorts` 的相對誤差不超過 "
+        f"{collect.EST_SHORTS_TOLERANCE['rel_tol']:g}，`ovfl_nets` 等於 Xplace 的數加上 "
+        "`empty_route_nets`。" + (f"沒有值：{'、'.join(unknown)}。" if unknown else "")])
+
+
+def xplace_table(comparison):
+    """The overflow nets of GAMER by the evaluator and by Xplace, development designs only."""
+    rows = [[row["design"], row["init"], *(count(num(row, name)) for name in (
+        "ovfl_nets", "ovfl_nets_xplace", "empty_route_nets")), row["xplace_check"]]
+        for row in comparison.rows.values()
+        if row["router"] == "gamer" and row["design"] in DEV and row.get("xplace_check")]
+    return table(["design", "init", "ovfl_nets（evaluator）", "ovfl_nets（Xplace）", "empty_route_nets",
+                  "核對"], rows)
+
+
+def empty_route_notes(comparison):
+    """The combinations that leave nets without any route, which only the evaluator counts."""
+    found = [row for row in comparison.rows.values() if num(row, "empty_route_nets")]
+    if not found:
+        return ""
+    text = ("留下完全沒有 route 的 net（`empty_route_nets`）的組合：" + "、".join(
+        f"{_label(row)}（{count(num(row, 'empty_route_nets'))} 條）" for row in found)
+        + "。evaluator 把這種 net 算成 overflow net，Xplace 不算")
+    if all(row.get("xplace_check") == "ok" for row in found):
+        text += "，所以這些列的 `ovfl_nets` 是 Xplace 的數加上這些 net"
+    return bullets([text + "。"])
+
+
+def score_side_notes(comparison, init):
+    """The designs where score and score_excl_pin disagree on which side of GAMER a router is."""
+    sides = {}
+    for (design, i, router), row in comparison.rows.items():
+        if i != init or router not in MAIN[1:]:
+            continue
+        base = comparison.get(design, init, "gamer")
+        plain, without = (divide(num(row, name), num(base, name))
+                          for name in ("score", "score_excl_pin"))
+        if None not in (plain, without) and (plain - 1) * (without - 1) < 0:
+            sides.setdefault(plain < 1, {}).setdefault(design, []).append(router)
+    lines = []
+    for below, designs in sides.items():
+        signs = ("小於", "大於") if below else ("大於", "小於")
+        where = "、".join(f"{design}（{', '.join(routers)}）" for design, routers in designs.items())
+        lines.append(f"`score / gamer` {signs[0]} 1 而 `score_excl_pin / gamer` {signs[1]} 1：{where}。"
+                     "在這些組合上，相對 gamer 是較好或較差，取決於 pin 內的 via 是否計入。")
+    return bullets(lines)
+
+
+def trace_notes(comparison):
+    """The combinations where the trace run of GAMER did not repeat the timed solution."""
+    found = [row for row in comparison.rows.values() if row["router"] == "gamer"]
+    if found and all(num(row, "trace_differs") is None for row in found):
+        return bullets([missing(comparison.path, "gamer 沒有 trace_differs 的值")])
+    differ = [_label(row) for row in found if num(row, "trace_differs")]
+    return bullets([f"gamer 的 trace 執行與 timed 執行得到不同解答的組合：{'、'.join(differ)}。這些組合由 "
+                    "trace 算出的指標，描述的不是比較表上的那個解答。"]) if differ else ""
+
+
+def repetition_notes(comparison):
+    """Combinations whose timed runs differ in peak memory, or too much in rr_s."""
+    repeated = [row for row in comparison.rows.values() if (num(row, "n_timed") or 0) > 1]
+    if not comparison.rows:
+        return ""
+    if not repeated:
+        return bullets(["沒有任何組合有 2 次以上的 timed 執行，無法檢查重複執行之間的差異。"])
+    lines = [f"重複執行之間的差異：檢查了 {len(repeated)} 個有 2 次以上 timed 執行的組合。"]
+    if any(num(row, "peak_gpu_same") is None for row in repeated):
+        unknown = [_label(row) for row in repeated if num(row, "peak_gpu_same") is None]
+        lines.append(missing(comparison.path, f"沒有 peak_gpu_same 的值：{'、'.join(unknown)}"))
+    peaks = [_label(row) for row in repeated if num(row, "peak_gpu_same") == 0]
+    if peaks:
+        lines.append(f"各次的 GPU 記憶體峰值不同：{'、'.join(peaks)}。表中的 `peak_gpu_mb` 是最大的一次。")
+    spreads = {_label(row): divide(high - low, rr_median(row)) for row in repeated
+               if None not in (low := num(row, "rr_s_min"), high := num(row, "rr_s_max"))}
+    wide = [f"{label}（{share(spread)}）" for label, spread in spreads.items()
+            if spread is not None and spread > RR_SPREAD_LIMIT]
+    if wide:
+        lines.append(f"`rr_s` 的（最大 − 最小）/ 中位數超過 {share(RR_SPREAD_LIMIT)}：{'、'.join(wide)}。")
+    return bullets(lines)
+
+
 def matrix_keys(comparison, init, designs, routers):
     """The planned combinations, then those of other designs that the file has."""
     others = dict.fromkeys(d for d, i, _ in comparison.rows if i == init and d not in SETS["full"])
@@ -305,11 +421,13 @@ def matrix_keys(comparison, init, designs, routers):
 def geomean_table(comparison, init):
     """Geometric means over the designs of the ratios against GAMER.
 
-    A design counts for a router when both have an ok timed run; the others are named.
+    A design counts for a router when both have an ok timed run, and for a column when both
+    values are there and not 0; the others are named.
     """
-    names = ["score", "score_excl_pin", "launches_total", "batches", "max_batch", "peak_gpu_mb"]
+    names = ["score", "score_excl_pin", "overflow_sum", "est_shorts", "launches_total", "batches",
+             "max_batch", "peak_gpu_mb"]
     designs = list(dict.fromkeys(d for d, i, _ in comparison.rows if i == init))
-    rows, excluded = [], {}
+    rows, excluded, unusable = [], {}, {}
     for label, group in (("全部", designs), ("開發集", [d for d in designs if d in DEV]),
                          ("保留集", [d for d in designs if d in HOLDOUT])):
         for router in MAIN[1:]:
@@ -323,18 +441,29 @@ def geomean_table(comparison, init):
             if not pairs:
                 continue
             speed = _geomean([divide(rr_median(base), rr_median(row)) for row, base in pairs])
+            means = []
+            for name in names:
+                usable = [(num(row, name), num(base, name)) for row, base in pairs
+                          if num(row, name) and num(base, name)]
+                means.append(_geomean([a / b for a, b in usable]) if usable else None)
+                if label == "全部" and len(usable) < len(pairs):
+                    unusable[name, router] = [row["design"] for row, base in pairs
+                                              if not (num(row, name) and num(base, name))]
             rows.append([label, router, len(pairs),
                          "NA" if speed is None else
                          f"{speed:.2f}×{MARK if any(few(*pair) for pair in pairs) else ''}",
-                         *(ratio(_geomean([divide(num(row, name), num(base, name))
-                                           for row, base in pairs]), 4) for name in names)])
+                         *(ratio(value, 4) for value in means)])
     notes = [] if rows else [
         missing(comparison.path, f"沒有 {init} 的 gamer 與 scalable-gr 成對的列")
         if comparison.columns else missing(comparison.path)]
     if any("NA" in row for row in rows):
-        notes.append("NA：這一組裡有設計缺少該欄的值，或值是 0。")
+        notes.append("NA：這一組裡沒有可計入該欄的設計；加速比則是有設計缺少時間。")
     notes += [f"未計入 {router}：{'、'.join(found)}（該 router 或 gamer 沒有成功的 timed run）"
               for router, found in excluded.items()]
+    notes += [f"`{name} / gamer` 未計入 {router}：{'、'.join(found)}（該 router 或 gamer 的值是 0 或缺少，"
+              "不能取幾何平均；該格只含其餘的設計）" for (name, router), found in unusable.items()]
+    if rows:
+        notes += definition_notes(names)
     if any(MARK in row[3] for row in rows):
         notes.append(FEW)
     return table(["設計", "router", "設計數", SPEEDUP_TITLE, *(f"{n} / gamer" for n in names)],
@@ -416,8 +545,11 @@ def acceptance_ratios(comparison):
     if all(value == "NA" for row in rows for value in row[1:]):
         rows = []
     routers = dict.fromkeys(router for _, a, b in pairs for router in (b, a))
-    return table(["比值（weak）", *DEV], rows, comparison.gaps(
-        [(d, "weak", r) for d in DEV for r in routers], dict.fromkeys(name for name, *_ in pairs)))
+    names = dict.fromkeys(name for name, *_ in pairs)
+    notes = comparison.gaps([(d, "weak", r) for d in DEV for r in routers], names)
+    if rows:
+        notes += [*definition_notes(names), RIPUP_NOTE]
+    return table(["比值（weak）", *DEV], rows, notes)
 
 
 def failed_runs(tag_dir):

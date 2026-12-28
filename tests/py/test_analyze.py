@@ -330,6 +330,7 @@ def test_m06_of_trace_runs(tmp_path):
         m06 = out["m06"]
         assert m06["mode"] == "trace"
         assert "timed run" in m06["note"] and "sweep_share_of_steps" in m06["note"]
+        assert "upper bound" in m06["note"] and "estimate" not in m06["note"]
         assert m06["sweep_share_of_steps"] == 1.0 and m06["f_maze"] == pytest.approx(0.5)
         assert "timed run" in out["m18"]["note"]
         if gamer:
