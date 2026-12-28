@@ -30,7 +30,8 @@ struct SrScore {
 SrScore srScore(const State& state, int net, cell_t e, const SrParams& params);
 
 // Removes selected branches until no overflowed edge of the start has a net left whose
-// removal scores above 0. Tasks go to the changed nets, and to those that need a route and
+// removal scores above 0. A net that loses a branch also loses every via between two
+// access points of one pin. Tasks go to the changed nets, and to those that need a route and
 // were unconnected before, if their terminalsOf() are more than one. Nets that are neither
 // keep their route as it is; of noroute nets nothing is ever removed. ebox is box.
 RipupResult ripupEdgeLevel(State& state, const SrParams& params);

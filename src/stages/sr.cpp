@@ -165,7 +165,6 @@ public:
     // Overflow is judged by the demand of the moment, after all removals so far.
     void rip(NetWork& w, int edge) {
         const RouteGraph& graph = w.graph;
-        w.touched = true;
         remove(w, edge);
         nodes_ = {graph.edges[edge].v, graph.edges[edge].u};  // a stack: u with all behind it first
         while (!nodes_.empty()) {
@@ -185,9 +184,28 @@ public:
             for (auto e = left_.rbegin(); e != left_.rend(); ++e)
                 nodes_.push_back(graph.edges[*e].u == node ? graph.edges[*e].v : graph.edges[*e].u);
         }
+        if (!w.touched) removeInPinVias(w);
+        w.touched = true;
     }
 
 private:
+    // Removes the vias that join two access points of one pin. The walk above never gets to
+    // them, as it stops at the pin, but the access points are one terminal without them.
+    // Project decision, to treat a pin's redundant stack of vias as net-level rip-up does;
+    // the paper does not discuss it. It is done at the first change of a net, so that the
+    // scores that follow see the relief.
+    void removeInPinVias(NetWork& w) {
+        const RouteGraph& graph = w.graph;
+        for (const std::vector<int>& pin : graph.pinNodes)
+            for (int node : pin)
+                for (int e : graph.adj[node]) {
+                    const RouteGraph::Edge& edge = graph.edges[e];
+                    if (w.alive[e] && edge.via && edge.u == node &&
+                        std::find(pin.begin(), pin.end(), edge.v) != pin.end())
+                        remove(w, e);
+                }
+    }
+
     bool overflowed(const RouteGraph::Edge& e) const {
         return e.via ? viaOverflow(state_.snap, state_.demand, e.key)
                      : wireOverflow(state_.snap, state_.demand, e.key);

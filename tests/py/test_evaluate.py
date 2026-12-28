@@ -33,8 +33,29 @@ def test_s1_metrics():
     assert r["ovfl_edges"] == 4 and abs(r["overflow_sum"] - 4 * (1.5 * 0.5**0.5 - 1)) < 1e-4
     assert r["est_shorts"] == 0.0
     assert r["ovfl_nets"] == 4 and r["empty_route_nets"] == 1
+    assert r["vias_in_pin"] == 0 and r["score_excl_pin"] == r["score"]
     assert r["score"] == pytest.approx(0.5 * r["gr_wl"] + 4 * 18 + 500 * r["est_shorts"])
     assert r["design"] == "S1" and r["router"] == "init"
+
+
+def test_vias_inside_a_pin():
+    """Net 0 of S1 with more access points: counted are the vias with both ends in one pin."""
+    s = synth.make_s1()
+    first = [horizontal(0, 1, 1), vertical(1, 1, 1), horizontal(2, 1, 1)]  # pin 0, layers 0 to 2
+    s["apCell"] = np.concatenate([first, s["apCell"][1:]]).astype(np.int32)
+    s["pinApOff"] = s["pinApOff"].copy()
+    s["pinApOff"][1:] += 2
+    sol = s1_solution(s)
+    r = evaluate.evaluate(s, sol)
+    assert (r["vias"], r["vias_in_pin"]) == (18, 2)
+    assert r["score_excl_pin"] == r["score"] - 4 * 2
+
+    # a second copy of the lower via counts; net 1 using the same via does not
+    sol["viaCell"] = np.concatenate([[first[0]], s["viaCell"][:4], [first[0]], s["viaCell"][4:]])
+    sol["netViaOff"] = s["netViaOff"] + np.array([0, 1, 2, 2, 2, 2, 2], np.int32)
+    r = evaluate.evaluate(s, sol)
+    assert (r["vias"], r["vias_in_pin"]) == (20, 3)
+    assert r["score_excl_pin"] == pytest.approx(0.5 * r["gr_wl"] + 4 * 17 + 500 * r["est_shorts"])
 
 
 def test_s1_demand_matches_snapshot():

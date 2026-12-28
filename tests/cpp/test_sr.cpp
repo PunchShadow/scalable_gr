@@ -249,6 +249,38 @@ TEST_CASE("a branch used once and one used twice") {
     requireConsistent(st, r);
 }
 
+TEST_CASE("a changed net loses the vias inside its pins") {
+    // Pin A has access points on layers 0 to 2 at (1, 4), joined by two vias, the lower one
+    // used twice. At (9, 4) pin B is on layer 0 and pin C on layer 1: the via between them
+    // joins two pins.
+    Net n = straight(1, 9, 4);
+    n.pins = {{pin(1, 4), G.idx(1, 1, 4), G.idx(2, 1, 4)}, {pin(9, 4)}, {G.idx(1, 9, 4)}};
+    n.route.vias.push_back(pin(1, 4));
+    State st = stateWith({n});
+
+    SECTION("changed") {
+        st.snap.capacity[G.idx(2, 5, 4)] = 0.5f;
+        const RipupResult r = ripupEdgeLevel(st, {});
+        REQUIRE(r.rippedWireEdges == 8);
+        REQUIRE(r.rippedVias == 3 + 1);  // in pin A, and from the wire down to pin C
+        REQUIRE(st.nets[0].route.vias == std::vector<int32_t>{pin(9, 4)});
+        REQUIRE(st.demand.vias[pin(1, 4)] == 0);
+        const std::vector<Terminal>& terms = taskOf(r, 0).terms;
+        REQUIRE(terms.size() == 2);
+        REQUIRE(terms[0].cells == n.pins[0]);
+        REQUIRE(terms[1].cells == std::vector<cell_t>{pin(9, 4), G.idx(1, 9, 4)});
+        requireConsistent(st, r);
+    }
+    SECTION("not changed") {
+        const RipupResult r = ripupEdgeLevel(st, {});
+        REQUIRE(r.tasks.empty());
+        REQUIRE(r.rippedVias == 0);
+        REQUIRE(st.nets[0].route.wires == n.route.wires);
+        REQUIRE(st.nets[0].route.vias == n.route.vias);
+        requireConsistent(st, r);
+    }
+}
+
 TEST_CASE("net that stays connected yields no task") {
     // a loop: y = 4 from x = 3 to 7 on layer 2, and around by y = 6
     Net n = straight(1, 9, 4);

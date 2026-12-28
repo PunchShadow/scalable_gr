@@ -125,6 +125,20 @@ def overflow_nets(snap, sol, wire_ovfl, via_ovfl):
     return marks
 
 
+def vias_in_pin(snap, sol):
+    """Vias, with multiplicity, that join two access points of one pin of their net."""
+    N, cells = snap["N"], _cells(snap)
+    pin = _net_of(snap["pinApOff"])  # of each access point
+    cell = snap["apCell"].astype(np.int64)
+    # the cell above, whose layer swaps the two coordinates
+    layer, across, along = cell // (N * N), cell // N % N, cell % N
+    above = (layer + 1) * N * N + along * N + across
+    lower = (layer + 1 < snap["L"]) & np.isin(pin * cells + above, pin * cells + cell)
+    net = _net_of(snap["netPinOff"])[pin[lower]]
+    via_net = _net_of(sol["netViaOff"])
+    return int(np.isin(via_net * cells + sol["viaCell"], net * cells + cell[lower]).sum())
+
+
 def _est_shorts(snap, wires, vias):
     pitch = float(snap["layerPitch"][1])
     h_first = 1 if snap["m1dir"] else 0
@@ -141,7 +155,10 @@ def _est_shorts(snap, wires, vias):
 
 
 def evaluate(snap, sol, weights=(0.5, 4.0, 500.0)):
-    """Metrics of `sol`; score = weights . (gr_wl, vias, est_shorts)."""
+    """Metrics of `sol`; score = weights . (gr_wl, vias, est_shorts).
+
+    score_excl_pin leaves out the vias_in_pin, which no connection needs.
+    """
     wires, vias = rebuild_demand(snap, sol)
     wire_ovfl, via_ovfl = overflow_marks(snap, wires, vias)
 
@@ -162,13 +179,19 @@ def evaluate(snap, sol, weights=(0.5, 4.0, 500.0)):
     excess = excess[excess > 0]
 
     est_shorts = _est_shorts(snap, wires, vias)
+    in_pin = vias_in_pin(snap, sol)
+
+    def score(via_count):
+        return float(weights[0] * gr_wl + weights[1] * via_count + weights[2] * est_shorts)
+
     return {
         "design": sol["design"], "router": sol["router"],
         "wl_edges": wl_edges, "gr_wl": gr_wl, "vias": num_vias,
         "ovfl_nets": ovfl_nets, "empty_route_nets": empty_route_nets,
         "ovfl_edges": int(excess.size), "overflow_sum": float(excess.sum(dtype=np.float64)),
         "est_shorts": est_shorts,
-        "score": float(weights[0] * gr_wl + weights[1] * num_vias + weights[2] * est_shorts),
+        "score": score(num_vias),
+        "vias_in_pin": in_pin, "score_excl_pin": score(num_vias - in_pin),
     }
 
 
