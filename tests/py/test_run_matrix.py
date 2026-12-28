@@ -116,6 +116,7 @@ def test_design_sets():
     ("ss_fwd", ["--batch-order", "forward"]),
     ("full_fwd", ["--boundary", "anbe", "--batch-order", "forward"]),
     ("ss_cap100", ["--boundary", "pad=0", "--batch-cap", "100"]),
+    ("full_cap100", ["--ripup", "edge", "--boundary", "anbe", "--batch-cap", "100"]),
 ])
 def test_router_commands(router, expected, tmp_path):
     frozen = {"rounds": 7, "anbe": {}, "route_len_per_pin": 130}
@@ -127,7 +128,7 @@ def test_router_commands(router, expected, tmp_path):
     assert "--anbe-params" not in pairs
     # only the variants named for it leave the default batch order and cap
     assert ("--batch-order" in pairs) == router.endswith("_fwd")
-    assert ("--batch-cap" in pairs) == (router == "ss_cap100")
+    assert ("--batch-cap" in pairs) == router.endswith("_cap100")
 
 
 def test_frozen_anbe_parameters_reach_the_router(tmp_path):

@@ -81,6 +81,7 @@ ROUTERS = {
     "ss_fwd": _sgr("net", "pad=0", "--batch-order", "forward"),
     "full_fwd": _sgr("edge", "anbe", "--batch-order", "forward"),
     "ss_cap100": _sgr("net", "pad=0", "--batch-cap", "100"),
+    "full_cap100": _sgr("edge", "anbe", "--batch-cap", "100"),
 }
 MODES = ("timed", "trace")
 MAX_ROUTE_LEN_PER_PIN = 1040
