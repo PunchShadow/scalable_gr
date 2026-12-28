@@ -309,3 +309,12 @@ evaluator 是單一 Python 程式，輸入快照與解答檔，兩個 router 都
 - `blind` 的 overflow net 數是 37,826、716,872、712,669，分別是論文 Table I（36,812、336,227、341,262）的 1.03、2.13、2.09 倍，量級相符。比例高是因為 GGR 先排除了 `noroute` 的 net，分母比論文小。沒有另外加中間強度的模式。
 - 限制轉折位置的做法（含純 L-shape）不採用，原因是太溫和，不是表達不出來。
 
+2026-12-28，Task 12／12b 的量測結果（`work/runs/task12/`、`work/runs/diag/`；`weak` 初始解、一輪 R&R、SS = net-level rip-up + `pad=0`）：
+
+- 批次的執行順序改為**正向**（依建立順序，大的 net 先繞），批次不設上限。這是論文 §III-B 的字面讀法（依面積由大到小排序，B1、B2……）。計畫原本寫「反向，與 GGR 相同」，前提不成立：GGR 每批上限 100，反向才幾乎等於小 net 先繞。`--batch-order reverse` 與 `--batch-cap K` 保留為開關。
+- overflow net 數（GAMER／SS 反向／SS 正向／SS 反向且每批上限 100）：`ispd19_test9` 15,589／44,160／19,427／6,417；`ispd18_test5` 2,049／514／645／406；`ispd19_test9_metal5` 的 SS 反向 44,201、正向 26,743。`ispd19_test9` 上 `pad=2`（反向）是 17,864。
+- score 在 `ispd19_test9` 上 SS 的每一種設定都低於 GAMER（167.7M–169.6M 對 171.5M）：線長多約 7%，via 少約 60%。
+- 時間（`rr_s`）：`ispd19_test9` SS 353 s、GAMER 646 s；`ispd18_test5` SS 21.8 s、GAMER 23.2 s。kernel launch 106 萬對 5,160 萬，GPU 記憶體峰值 0.93 GB 對 19.7 GB。加速比遠小於論文（3.3 倍與 10.8 倍），原因是原版 GAMER 在 RTX 4090 上每條 net 的時間約為論文 GAMER* 的 1/3 到 1/4；SS 每條 net 的時間與論文相近。
+- GAMER 從 `weak` 初始解會留下未連通的 net（`ispd19_test9` 227 條、`ispd18_test5` 5 條）。比較表加一欄 `disconnected`。
+- `pad=2` 的批次數是 `pad=0` 的 1.08 倍（論文 Fig. 9 是 2.10 倍）。
+
