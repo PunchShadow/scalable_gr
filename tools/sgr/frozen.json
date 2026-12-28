@@ -1,18 +1,7 @@
 {
   "weak_mode": "blind",
   "rounds": 3,
-  "anbe": {
-    "fTopo": [
-      0,
-      0.5,
-      1
-    ],
-    "theta": [
-      0.915,
-      0.9575,
-      0.9915
-    ]
-  },
+  "anbe": {},
   "route_len_per_pin": 130,
-  "frozen_commit": "2d952241da0f02251d64cc5cb63800735f6fabc2"
+  "frozen_commit": null
 }

@@ -6,20 +6,29 @@
 
 凍結的參數（`tools/sgr/frozen.json`）：
 
-| 參數 | 值 | 預設值 |
-|---|---|---|
-| `rounds` | 3 | 5 |
-| `anbe.fTopo` | 0, 0.5, 1 | 0.2, 0.5, 1 |
-| `anbe.theta` | 0.915, 0.9575, 0.9915 | 0.9, 0.95, 0.99 |
-| 其他 `AnbeParams` 欄位 | 預設值 | `pctl` 0.9、`sideStrip` 2、`kappa` 8、`rhoStar` 3、`usableMin` 0.1、`layerWeight` 由 router 依設計填入 |
-| `route_len_per_pin` | 130 | 130（這個 task 內沒有發生 route buffer overflow） |
-| `weak_mode` | `blind` | 沿用 Task 5 的決定 |
+| 參數 | 值 |
+|---|---|
+| `rounds` | 3（調整前是 5） |
+| `anbe` | `{}`，也就是全部用預設值：`fTopo` 0.2, 0.5, 1；`pctl` 0.9；`sideStrip` 2；`theta` 0.9, 0.95, 0.99；`kappa` 8；`rhoStar` 3；`usableMin` 0.1；`layerWeight` 由 router 依設計填入 |
+| `route_len_per_pin` | 130（這個 task 內沒有發生 route buffer overflow） |
+| `weak_mode` | `blind`（沿用 Task 5 的決定） |
 
-使用這組參數時要知道三件事：
+**調參的結果：在這次重現的兩個 `ispd19` 設計上，只有在 ANBE 對 overflow 幾乎沒有作用時，才達得到論文的最大批次比值。** 這兩個設計上 `max_batch` 比值到 0.9 時，`ovfl_nets` 比值是 0.94–0.99，沒有任何可採用的組別能多達成一個目標。最小的 `ispd18_test5` 不受此限：例如 tune1 在它上面的兩個比值是 0.968 與 0.767。
 
-1. 六個目標只達成四個。`max_batch` 比值在 `ispd19_test9` 是 0.814、在 `ispd19_test9_metal5` 是 0.765，離 0.9 分別差 0.086 與 0.135。
-2. 它勝過預設值，只靠 `ispd18_test5` 的最大批次從 196 變成 205（門檻是 199）。代價是 ANBE 降低 overflow 的效果變小：`ovfl_nets` 比值的幾何平均從 0.814 變成 0.871。
-3. 可採用條件是在 `rounds = 5` 下檢查的。換成凍結的 `rounds = 3`，`ispd18_test5` 的 `ovfl_nets` 比值是 465 / 516 = 0.901，比上限 0.90 多約 1 條 net（見「以凍結值複查」）。
+凍結值達成六個目標中的三個：三個設計的 `batches` 比值都在範圍內，`max_batch` 比值都不到 0.9。`max_batch` 比值依 `ispd18_test5`、`ispd19_test9`、`ispd19_test9_metal5` 的順序是 0.887、0.771、0.723，分別差 0.013、0.129、0.177。
+
+第一次凍結（commit `2d95224`）用的是 tune7，已依下面的裁定撤回。
+
+## Controller 的裁定：撤回 tune7，改用預設值
+
+選擇規則原本的寫法會選出 tune7。以下裁定改的是規則的解讀：
+
+1. 可採用條件的目的，是讓最後報告的設定保有 ANBE 的效果。規則指定以 `dev_order`（`rounds = 5`）為基準，只因為那是當時已有的資料。在凍結的 `rounds = 3` 下，tune7 在 `ispd18_test5` 上不符合條件（465 / 516 = 0.901）。
+2. tune7 多達成的那一個目標，是最小的設計上 `max_batch` 205 對 196（門檻 199）。同一個設計的 `ovfl_nets` 在相鄰的 `theta` 值之間不單調地在 388 到 500 之間變動，所以這個差異低於量測能分辨的程度。
+3. 「勝過預設值」是指達成更多目標。只和預設值同分的組別（tune4、tune5、tune6）不採用，因為預設值是設計 spec 事先定下的值（P90／P95／P99，§6.3）。
+4. 沒有任何可採用的組別在 `ispd19_test9` 或 `ispd19_test9_metal5` 上改變目標的達成情形。在這兩個設計上讓 `max_batch` 比值達到 0.9 的組別（tune1 只在 `ispd19_test9` 上，tune2 在兩個上），`ovfl_nets` 比值是 0.94–0.99。
+
+輪數的規則同時改為單向，而且是在跑預設參數的 `rounds` 3 與 8 之前定下的：每個設計都要 `requeued == 0` 且 `score(r) ≤ 1.005 · score(8)`，從 3、5、8 中選符合的最小值。`score` 比 `rounds = 8` 低不構成淘汰理由。
 
 ## Step 1：預設參數的批次統計
 
@@ -77,7 +86,7 @@
 
 - **可採用**：每個設計都要 `ovfl_nets(ss_anbe) ≤ 0.90 · ovfl_nets(ss)`，而且 `score(ss_anbe) ≤ 1.005 · score(ss)`。
 - **六個目標**：每個設計兩個，`batches` 比值在 1.0–1.25，`max_batch` 比值 ≥ 0.9。
-- 在可採用的組別中選達成目標最多的；同分時選 `ovfl_nets` 比值幾何平均較小的。
+- 在可採用的組別中選達成目標最多的；同分時選 `ovfl_nets` 比值幾何平均較小的。裁定後，與預設值同分的組別不採用。
 
 試過的組別（沒列出的欄位都是預設值，全部 `rounds = 5`）：
 
@@ -130,12 +139,12 @@
 | tune6 | 是 | 3/6 | 0.8145 |
 | tune7 | 是 | 4/6 | 0.8713 |
 
-選 **tune7**：可採用的組別中，只有它達成 4 個目標。
+照規則原本的寫法會選 tune7：可採用的組別中，只有它達成 4 個目標。依上面的裁定，它已撤回，**採用預設值**。
 
 觀察：
 
 - 最大批次與 overflow 互相牴觸。`theta` 越高，擴張的邊越少，最大批次越大，ANBE 的效果也越小。tune2 六個目標全部達成，但兩個 `ispd19` 設計的 `ovfl_nets` 只比 `ss` 少 1–2%，等於幾乎關掉 ANBE。
-- `ispd18_test5` 的 `ovfl_nets` 只有幾百條，而且不隨 `theta` 單調變化（預設 411、tune3 500、tune1 394、tune2 461）。這個設計上幾十條的差異不宜解讀成參數的效果，而 tune7 勝出正好取決於這個設計。
+- `ispd18_test5` 的 `ovfl_nets` 只有幾百條，而且不隨 `theta` 單調變化（預設 411、tune3 500、tune1 394、tune2 461）。這個設計上幾十條的差異不宜解讀成參數的效果，而 tune7 多達成的目標正好取決於這個設計。
 - 只把 `fTopo` 的第一項改成 0（tune4）幾乎沒有影響。
 
 沒有試的部分：
@@ -145,6 +154,26 @@
 - `kappa`、`pctl`、`sideStrip` 是論文寫明的值（8 個 GCell、第 90 百分位、寬 2 個 GCell），沒有調。`rhoStar` 與 `usableMin` 不在這次排定的調整順序內，也沒有調。
 
 ## Step 3：sweep 輪數
+
+### 預設 ANBE 參數（據此選擇）
+
+`full`；`rounds` 3 與 8 是 tag `tune_def_r3`、`tune_def_r8`，`rounds` 5 取自 `dev_order`。
+
+| design | rounds | tag | requeued | failed_nets | ovfl_nets | score | score(r) / score(8) | 符合 | rr_s | batches | max_batch | launches_total |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ispd18_test5 | 3 | tune_def_r3 | 0 | 0 | 289 | 15.910M | 1.00018 | 是 | 15.3 | 566 | 184 | 201486 |
+| ispd18_test5 | 5 | dev_order | 0 | 0 | 278 | 15.907M | 1.00000 | 是 | 20.7 | 566 | 184 | 280722 |
+| ispd18_test5 | 8 | tune_def_r8 | 0 | 0 | 278 | 15.907M | 1.00000 | 是 | 29.0 | 566 | 184 | 399576 |
+| ispd19_test9 | 3 | tune_def_r3 | 0 | 0 | 19883 | 167.071M | 1.00000 | 是 | 249.3 | 1340 | 2315 | 586180 |
+| ispd19_test9 | 5 | dev_order | 0 | 0 | 19636 | 167.071M | 1.00000 | 是 | 338.3 | 1340 | 2315 | 817436 |
+| ispd19_test9 | 8 | tune_def_r8 | 0 | 0 | 19636 | 167.071M | 1.00000 | 是 | 470.8 | 1340 | 2315 | 1164320 |
+| ispd19_test9_metal5 | 3 | tune_def_r3 | 0 | 0 | 21617 | 160.670M | 0.99573 | 是 | 106.5 | 1163 | 3222 | 488288 |
+| ispd19_test9_metal5 | 5 | dev_order | 0 | 0 | 20989 | 161.165M | 0.99880 | 是 | 137.8 | 1163 | 3222 | 680812 |
+| ispd19_test9_metal5 | 8 | tune_def_r8 | 0 | 0 | 20999 | 161.359M | 1.00000 | 是 | 183.5 | 1163 | 3222 | 969598 |
+
+選 **3**：三個設計都符合，是最小的候選值。`score` 與 `rounds = 8` 相比，最多高 0.02%（`ispd18_test5`），`ispd19_test9_metal5` 則低 0.43%。`rr_s` 是 `rounds = 5` 的 0.74–0.77 倍。
+
+### 已撤回的 tune7 參數（只作記錄）
 
 `full`，ANBE 用 tune7；tag `tune_r3`、`tune_r5`、`tune_r8`。
 
@@ -160,11 +189,25 @@
 | ispd19_test9_metal5 | 5 | 0 | 0 | 21505 | 161.086M | -0.1431% | 136.4 | 1152 | 3370 | 677666 |
 | ispd19_test9_metal5 | 8 | 0 | 0 | 21548 | 161.317M | +0.0000% | 182.4 | 1152 | 3370 | 965132 |
 
-選 **3**：三個設計的 `requeued` 都是 0，`score` 與 `rounds = 8` 的差都在 0.5% 以內，是符合條件的最小值。差最多的是 `ispd19_test9_metal5` 的 −0.444%，接近上限，但方向是 `rounds = 3` 的 `score` 較低（較好）。`rr_s` 是 `rounds = 5` 的 0.74–0.78 倍。
+當時依雙向的規則（與 `rounds = 8` 相差 ≤ 0.5%）同樣選出 3。
 
-## 以凍結值複查
+## 凍結的輪數下的可採用條件與六個目標
 
-Step 2 的比較用的是 `rounds = 5` 的 `ss`。輪數改成 3 之後，用凍結值重跑 `ss` 與 `ss_anbe`（tag `tune_frozen_check`）。這是計畫以外的檢查，沒有用來更改選擇。
+比較 `ss` 與 `ss_anbe`，都是 `rounds = 3`。`ss` 不受 ANBE 參數影響，兩張表共用 tag `tune_frozen_check` 的 `ss`。
+
+### 預設參數（凍結值）
+
+`ss_anbe` 是 tag `tune_def_r3`。
+
+| design | batches（ss → ss_anbe / 比值） | max_batch | ovfl_nets | score | rr_s | requeued / failed_nets | 可採用 | 達標 |
+|---|---|---|---|---|---|---|---|---|
+| ispd18_test5 | 520 → 558 / 1.073 | 221 → 196 / 0.887 | 516 → 411 / 0.7965 | 15.950M → 15.995M / 1.0028 | 14.7 → 16.3 | 0 / 0 | 是 | 1/2 |
+| ispd19_test9 | 1279 → 1340 / 1.048 | 3271 → 2522 / 0.771 | 44191 → 36162 / 0.8183 | 169.543M → 169.057M / 0.9971 | 236.5 → 265.5 | 0 / 0 | 是 | 1/2 |
+| ispd19_test9_metal5 | 1094 → 1156 / 1.057 | 4842 → 3500 / 0.723 | 44444 → 36521 / 0.8217 | 163.199M → 162.685M / 0.9968 | 88.4 → 99.7 | 0 / 0 | 是 | 1/2 |
+
+三個設計都可採用，達成 3/6 個目標，`ovfl_nets` 比值的幾何平均是 0.812。
+
+### tune7（已撤回，只作記錄）
 
 | design | batches 比值 | max_batch 比值 | ovfl_nets（ss → ss_anbe / 比值） | score（ss → ss_anbe / 比值） | rr_s | requeued + failed_nets | 可採用 |
 |---|---|---|---|---|---|---|---|
@@ -172,21 +215,21 @@ Step 2 的比較用的是 `rounds = 5` 的 `ss`。輪數改成 3 之後，用凍
 | ispd19_test9 | 1.039 | 0.814 | 44191 → 38836 / 0.879 | 169.543M → 169.045M / 0.9971 | 236.5 → 263.7 | 0 | 是 |
 | ispd19_test9_metal5 | 1.045 | 0.765 | 44444 → 38415 / 0.864 | 163.199M → 162.648M / 0.9966 | 88.4 → 98.7 | 0 | 是 |
 
-`ispd18_test5` 的 `ovfl_nets` 比值是 0.901，超過上限 0.90（上限是 464.4 條，實際 465 條）。其餘條件都成立。選擇規則指定以 `dev_order`（`rounds = 5`）的 `ss` 為基準，所以仍照規則凍結 tune7。若要求在 `rounds = 3` 下也可採用，tune7 就不合格；預設值與 tune4 沒有在 `rounds = 3` 下跑過 `ss_anbe`，不能直接替代。
+`ispd18_test5` 的 `ovfl_nets` 超過上限（上限 464.4 條，實際 465 條）。
 
 ## Step 4：nsys 核對 launch 次數
 
-`nsys` 跑的是凍結的設定（`full`，`rounds = 3`，tune7 的 ANBE 參數），`cuda_api_sum` 報表的 `cudaLaunchKernel`：
+`nsys` 跑的是凍結的設定（`full`，`rounds = 3`，預設的 ANBE 參數；輸出在 `work/runs/nsys_def/`），`cuda_api_sum` 報表的 `cudaLaunchKernel`：
 
 | design | router | 計數器 | `nsys` 次數 | 差 | `cudaLaunchKernel` 累計時間 |
 |---|---|---|---|---|---|
-| ispd18_test5 | full | 199706 | 199706 | 0 | 0.269 s |
-| ispd19_test9 | full | 581666 | 581666 | 0 | 0.802 s |
-| ispd19_test9_metal5 | full | 486022 | 486022 | 0 | 0.676 s |
+| ispd18_test5 | full | 201486 | 201486 | 0 | 0.272 s |
+| ispd19_test9 | full | 586180 | 586180 | 0 | 0.819 s |
+| ispd19_test9_metal5 | full | 488288 | 488288 | 0 | 0.668 s |
 | ispd18_test5 | gamer | 3715454 | 3715473 | 19（0.0005%） | 18.661 s |
 
 - `scalable-gr` 的計數器是 `summary.json` 的 `launches_total`。GAMER 的是 `launches_total` 3715452 加上 `aux` 2 與 `trace_count` 0。容許值是 1%。
 - GAMER 多出的 19 次與 Task 6 在 `ispd19_test3` 上的差相同，當時查出是 worker 在 `run_ggr` 之後呼叫的 2 個 map kernel 與 torch 的 17 次。這次只比對總數，沒有重新逐一歸類。
-- 三個 `full` 在 `nsys` 下的解答檔與 `tune_r3` 的逐位元相同。
+- 三個 `full` 在 `nsys` 下的解答檔與 `tune_def_r3` 的逐位元相同。
 - 累計時間是在 `nsys` 下量到的，包含它的額外負擔。
 - **限制**：GAMER 只在 `ispd18_test5` 上核對。`ispd19_test9` 的一次 GAMER run 約有 5,200 萬次 launch，`nsys` 的擷取檔會有數十 GB。這兩個大設計的 GAMER launch 次數只依據 host 端計數器；同一段計數程式在 `ispd19_test3`（Task 6）與 `ispd18_test5` 上都核對過。
