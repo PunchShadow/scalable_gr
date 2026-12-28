@@ -35,7 +35,7 @@ spec §11 留給實作者、或 spec 沒寫到而本計畫定下來的事：
 3. 檔案格式是「具名區段容器」（Task 2），`meta` 區段是 `key=value` 文字。
 4. score 沿用 ICCAD19 的權重，也就是 GGR 的 raw 單位成本：`score = 0.5·gr_wl + 4·vias + 500·est_shorts`，`gr_wl` 與 `est_shorts` 的算法照抄 Xplace 的 `calc_gr_wl_via` 與 `estimate_num_shorts`。
 5. sweep 排程：每個 attachment 先做一次 `reset`、一次 via 鬆弛，再做 R 輪 `(H, V, via)`。開頭多一次 via 是為了讓位於第 0 層的 pin 在第一輪就能進入走線層。
-6. 批次依建立順序**正向**執行（`--batch-order forward`，預設），批次不設上限（`--batch-cap 0`）。原先寫「與 GGR 相同：反向執行（小的 net 先繞）」，Task 12b 實測後撤回：GGR 每批上限 100，反向才幾乎等於小 net 先繞；不設上限時小 net 會填進最早幾批的空隙而最後才繞。`reverse` 與 `--batch-cap` 保留為開關。數字見 spec §12。
+6. 批次依建立順序的**反向**執行（`--batch-order reverse`，預設），批次不設上限（`--batch-cap 0`）。這是 GGR 迴圈的方向，也是論文的定性結論（padding 與 ANBE 降低 overflow）在三個開發集設計上都重現的順序。原先的理由「等於小的 net 先繞」不成立（那只在 GGR 每批上限 100 時成立）。Task 13 曾暫時改成正向，Task 14 取得兩種順序 × 五個變體的完整對照後改回。`forward` 與 `--batch-cap` 保留為開關。數字見 spec §12。
 7. 連通檢查寫在 C++（`scalable-gr check`），router 與 evaluator 共用。
 8. backtrace 與 commit 在 GPU 上做（每條 net 一個 thread），CPU 只下載每條 net 的精簡路徑。
 9. `dist` 用 `int32`，`INF_DIST = 1'000'000'000`；候選值用 `int64` 計算，達到 `INF_DIST` 就捨棄。prefix 用 `int64`。
@@ -848,7 +848,7 @@ for iter = 1..rrrIters:
     engine.uploadDemand(state.demand);  queue = rip.tasks
     while queue 非空:
         batches = makeBatches(queue);  queue 清空
-        for b in batches（預設依建立順序；`--batch-order reverse` 時反向）:
+        for b in batches 的反向（預設；`--batch-order forward` 時依建立順序）:
             engine.computeCosts(params);  engine.beginBatch(b)             // 一批一個 cost version
             while !engine.batchDone(): 每個 outcome 用 ref::pathToRoute 併入該 net 的 route 並 applyRoute(+1)
             批內每條 net：connected() 不成立（含 stalled）-> terms = terminalsOf()；expandForRetry()；放回 queue

@@ -318,3 +318,10 @@ evaluator 是單一 Python 程式，輸入快照與解答檔，兩個 router 都
 - GAMER 從 `weak` 初始解會留下未連通的 net（`ispd19_test9` 227 條、`ispd18_test5` 5 條）。比較表加一欄 `disconnected`。
 - `pad=2` 的批次數是 `pad=0` 的 1.08 倍（論文 Fig. 9 是 2.10 倍）。
 
+2026-12-28，Task 13／14 的量測結果與三項裁定（`work/runs/task13/`、`work/runs/task14/`、`work/runs/diag/`）：
+
+- **批次執行順序定為反向**（上一則的「正向」撤回）。完整方法（SR + ANBE）在三個開發集設計上，overflow net 數正向／反向是 `ispd18_test5` 378／278、`ispd19_test9` 12,103／19,636、`ispd19_test9_metal5` 18,259／20,989；score 三個設計都是反向較好（16.149M／15.907M、167.589M／167.071M、161.397M／161.165M）。ANBE 相對於不用 ANBE 的 overflow net 數：反向是 0.76–0.82 倍（三個設計），正向是 0.92、1.21、1.08 倍。固定 `pad=2` 也是反向才降低 overflow（`ispd19_test9`：反向 44,160 → 17,864，正向 19,427 → 45,423）。論文的定性結論只在反向下重現，反向也是 GGR 迴圈的方向。overflow net 的條數對順序很敏感：留下的 overflow 幾乎都是「剛好滿載的邊再加一個 via 的 0.06 track」，取決於小 net 多晚才繞。
+- **SR 動到的 net 一併移除 pin 內 via**（兩端都是同一個 pin 的接入點的 via）。它們對連通沒有作用，整條重繞時自然消失；不移除的話 `ispd19_test9` 會留下 573 萬個。evaluator 另外輸出 `vias_in_pin` 與 `score_excl_pin`。主要指標維持 §6.5 的 `score`，兩者並列。
+- **ANBE 的壅塞紓解項 ρ 改為逐條 net 計算**：`ρ(n) = before(n) / self(n)`，`self(n)` 是「只移除這條 net 自己的線與 via 之後，它原本經過的邊剩下的 overflow」；`self = 0` 時該 net 不擴張，沒有線 overflow 的 net 也不擴張。原本用「所有 net 拆完之後的 overflow」，在真實設計上幾乎都是 0，使排序失效。依據是論文 §III-B「拆掉這條 net 本身就已釋放足夠資源時，抑制不必要的擴張」；論文沒有給公式。
+- SR 相對於整條拆線（反向、`pad=0`）：`ispd19_test9` 的 `rr_s` 353 → 307 s，overflow net 44,160 → 24,779；重繞的 net 是 overflow net 的 0.92（論文 0.58），拆線階段占 `rr_s` 的 17%（論文 11.3%）。
+
