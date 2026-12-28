@@ -1,0 +1,344 @@
+"""The experiment runner and the comparison table; every router command is a stub."""
+import csv
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from sgr import collect, run_matrix, snapio, synth
+
+PATTERN_HASH = f"{snapio.state_hash(synth.make_s1()):016x}"
+EVAL = {"design": "ispd18_test1", "router": "r", "gr_wl": 10.0, "vias": 4, "ovfl_nets": 1,
+        "overflow_sum": 2.0, "est_shorts": 0.5, "score": 100.0, "disconnected_nets": 0,
+        "vias_in_pin": 2, "score_excl_pin": 92.0}
+
+# Stands for both routers: argv = out directory, what to report as JSON.
+STUB = """
+import json, pathlib, sys
+out, report = pathlib.Path(sys.argv[1]), json.loads(sys.argv[2])
+(out / "solution.sol").write_text(report.pop("solution", "routes"))
+(out / "summary.json").write_text(json.dumps(report))
+(out / "ran").write_text("1")
+"""
+
+
+@pytest.fixture
+def sandbox(tmp_path, monkeypatch):
+    """Runs, snapshots and frozen.json under tmp_path, with no GPU, Xplace or router."""
+    frozen = tmp_path / "frozen.json"
+    frozen.write_text(json.dumps({"weak_mode": "blind", "rounds": 5, "anbe": {},
+                                  "route_len_per_pin": 130, "frozen_commit": None}))
+    snap = tmp_path / "s1.snap"
+    snapio.write_snapshot(snap, synth.make_s1())
+    monkeypatch.setattr(run_matrix, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(run_matrix, "FROZEN", frozen)
+    monkeypatch.setattr(run_matrix, "ensure_snapshot", lambda *args: snap)
+    monkeypatch.setattr(run_matrix, "gpu_compute_pids", lambda g: [])
+    monkeypatch.setattr(run_matrix, "eval_command", lambda snapshot, out: [
+        sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])",
+        str(out / "eval.json"), json.dumps(EVAL)])
+    return tmp_path
+
+
+def stub_router(monkeypatch, report):
+    """`report(combo, length)` is what the stubbed router says; returns the commands made."""
+    made = []
+
+    def command(combo, out, snapshot, gpu, frozen, run_id):
+        made.append((combo, frozen["route_len_per_pin"]))
+        return [sys.executable, "-c", STUB, str(out),
+                json.dumps(report(combo, frozen["route_len_per_pin"]))]
+
+    monkeypatch.setattr(run_matrix, "router_command", command)
+    return made
+
+
+def good_report(combo, length):
+    if combo.router == "gamer":
+        return {"pr_state_hash": PATTERN_HASH, "route_buf_overflow": 0, "iter_sec": [9.0, 1.0, 0.5],
+                "mr_nets": 3, "mr_batches": 2, "max_batch": 2, "launches_total": 40,
+                "launches": {"path": 5}, "peak_gpu_bytes": 2 << 20}
+    return {"rr_s": 2.0, "nets_rerouted": 3, "batches": 2, "max_batch": 2, "launches_total": 30,
+            "peak_gpu_bytes": 3 << 20, "ripup_s": 0.5, "boundary_s": 0.25, "batching_s": 0.125,
+            "maze_s": 1.0, "attachments": 5, "dram_read_B": 11, "dram_write_B": 12,
+            "dram_read_dense_B": 13, "dram_write_dense_B": 14}
+
+
+def matrix(*extra, routers="ss", modes="timed", repeats="1"):
+    return run_matrix.main(["--designs", "ispd18_test1", "--init", "z", "--routers", routers,
+                            "--modes", modes, "--repeats", repeats, "--gpu", "1", "--tag", "t",
+                            *extra])
+
+
+def run_dir(sandbox, router, run):
+    return sandbox / "runs" / "t" / "ispd18_test1" / "z" / router / run
+
+
+def status(sandbox, router, run="timed_1"):
+    return json.loads((run_dir(sandbox, router, run) / "status.json").read_text())
+
+
+def table(sandbox):
+    out = sandbox / "comparison.csv"
+    code = collect.main(["--tag", "t", "--out", str(out)])
+    with open(out, newline="") as f:
+        return code, {row["router"]: row for row in csv.DictReader(f)}, out.read_text()
+
+
+def test_dry_run_lists_matrix(capsys):
+    run_matrix.main(["--designs", "dev", "--init", "weak", "--routers", "gamer,ss,full",
+                     "--modes", "timed,trace", "--repeats", "5", "--gpu", "1", "--tag", "t",
+                     "--dry-run"])
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("RUN ")]
+    assert len(lines) == 3 * 3 * (5 + 1)
+
+
+def test_design_sets():
+    sets = run_matrix.SETS
+    assert sets["smoke"] == ["ispd18_test1", "ispd19_test3"]
+    assert len(sets["dev"]) == 3 and len(sets["holdout"]) == 9
+    assert sets["full"] == sets["dev"] + sets["holdout"]
+
+
+@pytest.mark.parametrize("router, expected", [
+    ("ss", ["--ripup", "net", "--boundary", "pad=0"]),
+    ("ss_sr", ["--ripup", "edge", "--boundary", "pad=0"]),
+    ("ss_anbe", ["--ripup", "net", "--boundary", "anbe"]),
+    ("full", ["--ripup", "edge", "--boundary", "anbe"]),
+    ("ss_pad1", ["--ripup", "net", "--boundary", "pad=1"]),
+    ("ss_pad2", ["--ripup", "net", "--boundary", "pad=2"]),
+    ("ss_fwd", ["--batch-order", "forward"]),
+    ("full_fwd", ["--boundary", "anbe", "--batch-order", "forward"]),
+    ("ss_cap100", ["--boundary", "pad=0", "--batch-cap", "100"]),
+])
+def test_router_commands(router, expected, tmp_path):
+    frozen = {"rounds": 7, "anbe": {}, "route_len_per_pin": 130}
+    combo = run_matrix.Combo("ispd18_test1", "z", router, "timed", 1)
+    command = run_matrix.router_command(combo, tmp_path, tmp_path / "a.snap", 1, frozen, "id")
+    assert " ".join(expected) in " ".join(command)
+    pairs = dict(zip(command[2::2], command[3::2]))
+    assert (pairs["--rounds"], pairs["--mode"], pairs["--variant"]) == ("7", "timed", router)
+    assert "--anbe-params" not in pairs
+    # only the variants named for it leave the default batch order and cap
+    assert ("--batch-order" in pairs) == router.endswith("_fwd")
+    assert ("--batch-cap" in pairs) == (router == "ss_cap100")
+
+
+def test_frozen_anbe_parameters_reach_the_router(tmp_path):
+    frozen = {"rounds": 5, "anbe": {"kappa": 4, "theta": [0.8, 0.9, 1]}, "route_len_per_pin": 130}
+    for router, takes in (("full", True), ("ss", False)):
+        combo = run_matrix.Combo("ispd18_test1", "z", router, "timed", 1)
+        command = run_matrix.router_command(combo, tmp_path, tmp_path / "a", 1, frozen, "id")
+        assert ("--anbe-params" in command) == takes
+    assert (tmp_path / "anbe.kv").read_text() == "kappa=4\ntheta=0.8,0.9,1\n"
+
+
+def test_gamer_commands(tmp_path):
+    frozen = {"rounds": 5, "anbe": {}, "route_len_per_pin": 260}
+    timed, trace = (run_matrix.router_command(
+        run_matrix.Combo("ispd18_test1", "weak", "gamer", mode, 1), tmp_path, tmp_path / "a", 1,
+        frozen, "id") for mode in ("timed", "trace"))
+    assert "sgr.xplace_worker" in timed
+    assert " ".join(["--rrr-iters", "1"]) in " ".join(timed)
+    assert timed[timed.index("--route-len-per-pin") + 1] == "260"
+    assert "--snapshot-out" not in timed + trace and "--trace-dir" not in timed
+    assert trace[trace.index("--trace-dir") + 1] == str(tmp_path)
+
+
+def test_ok_run_is_recorded_and_not_repeated(sandbox, monkeypatch):
+    made = stub_router(monkeypatch, good_report)
+    assert matrix(routers="ss,gamer") == 0
+    for router in ("ss", "gamer"):
+        record = status(sandbox, router)
+        assert (record["status"], record["returncode"], record["gpu_idle_checked"]) == ("ok", 0, True)
+        assert record["wall_s"] > 0
+        assert record["solution_sha256"] == hashlib.sha256(b"routes").hexdigest()
+        assert str(sys.executable) in (run_dir(sandbox, router, "timed_1") / "cmd.txt").read_text()
+    assert matrix(routers="ss,gamer") == 0 and len(made) == 2
+    assert matrix("--force", routers="ss,gamer") == 0 and len(made) == 4
+
+
+def test_failed_combo_does_not_stop_others(sandbox, monkeypatch, capsys):
+    monkeypatch.setattr(run_matrix, "router_command", lambda *args: ["false"])
+    assert matrix(routers="ss,ss_sr,full") == 1
+    for router in ("ss", "ss_sr", "full"):
+        assert (status(sandbox, router)["status"], status(sandbox, router)["returncode"]) == ("fail", 1)
+    assert "fail: 3" in capsys.readouterr().out
+
+
+def test_failed_evaluation_is_a_failure(sandbox, monkeypatch):
+    stub_router(monkeypatch, good_report)
+    monkeypatch.setattr(run_matrix, "eval_command", lambda *args: ["false"])
+    assert matrix() == 1
+    assert status(sandbox, "ss")["status"] == "fail"
+
+
+def test_timeout(sandbox, monkeypatch):
+    monkeypatch.setattr(run_matrix, "router_command", lambda *args: ["sleep", "30"])
+    assert matrix("--timeout", "0.2") == 1
+    assert status(sandbox, "ss")["status"] == "timeout"
+
+
+def test_gpu_busy_is_skipped(sandbox, monkeypatch):
+    made = stub_router(monkeypatch, good_report)
+    monkeypatch.setattr(run_matrix, "gpu_compute_pids", lambda g: [1234])
+    assert matrix(modes="timed,trace") == 1
+    assert status(sandbox, "ss")["status"] == "gpu_busy"
+    assert not (run_dir(sandbox, "ss", "timed_1") / "ran").exists()
+    assert status(sandbox, "ss", "trace_1")["status"] == "ok"
+    assert [combo.mode for combo, _ in made] == ["trace"]
+
+
+def test_own_children_do_not_make_the_gpu_busy(monkeypatch):
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        monkeypatch.setattr(run_matrix, "gpu_compute_pids", lambda g: [child.pid, os.getpid(), 1])
+        assert run_matrix.foreign_pids(1) == [1]
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_trace_needs_disk_space(sandbox, monkeypatch):
+    made = stub_router(monkeypatch, good_report)
+    monkeypatch.setattr(run_matrix, "free_bytes", lambda path: 19 * 2**30)
+    assert matrix(modes="timed,trace") == 1
+    assert status(sandbox, "ss", "trace_1")["status"] == "disk_low"
+    assert status(sandbox, "ss")["status"] == "ok"
+    assert [combo.mode for combo, _ in made] == ["timed"]
+
+
+def test_pattern_state_mismatch(sandbox, monkeypatch):
+    stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "pr_state_hash": "0" * 16})
+    assert matrix(routers="gamer") == 1
+    assert status(sandbox, "gamer")["status"] == "pr_state_mismatch"
+
+
+def test_route_buffer_overflow_doubles_the_limit(sandbox, monkeypatch):
+    made = stub_router(monkeypatch, lambda c, n: {**good_report(c, n),
+                                                  "route_buf_overflow": int(n < 500)})
+    assert matrix(routers="gamer") == 0
+    assert [length for _, length in made] == [130, 260, 520]
+    assert json.loads(run_matrix.FROZEN.read_text())["route_len_per_pin"] == 520
+
+
+def test_route_buffer_limit_stops_at_1040(sandbox, monkeypatch):
+    made = stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "route_buf_overflow": 1})
+    assert matrix(routers="gamer") == 1
+    assert [length for _, length in made] == [130, 260, 520, 1040]
+    assert status(sandbox, "gamer")["status"] == "route_buf_overflow"
+
+
+def test_frozen_route_buffer_limit_is_not_changed(sandbox, monkeypatch):
+    frozen = json.loads(run_matrix.FROZEN.read_text())
+    run_matrix.FROZEN.write_text(json.dumps({**frozen, "frozen_commit": "abc"}))
+    before = run_matrix.FROZEN.read_bytes()
+    made = stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "route_buf_overflow": 1})
+    assert matrix(routers="gamer") == 1
+    assert len(made) == 1 and run_matrix.FROZEN.read_bytes() == before
+    assert status(sandbox, "gamer")["status"] == "route_buf_overflow"
+
+
+def test_snapshot_is_made_once_and_remade_when_stale(tmp_path, monkeypatch):
+    patch = tmp_path / "a.patch"
+    patch.write_text("")
+    source = tmp_path / "source.snap"
+    snapio.write_snapshot(source, {**synth.make_s1(), "init": "blind"})
+    made = []
+
+    def command(design, init, gpu, out, summary, length):
+        made.append(init)
+        return [sys.executable, "-c",
+                "import pathlib, shutil, sys; shutil.copy(sys.argv[1], sys.argv[2]); "
+                "pathlib.Path(sys.argv[3]).write_text('{\"route_buf_overflow\": 0}')",
+                str(source), str(out), str(summary)]
+
+    monkeypatch.setattr(run_matrix, "SNAPS", tmp_path / "snap")
+    monkeypatch.setattr(run_matrix, "PATCH", patch)
+    monkeypatch.setattr(run_matrix, "snapshot_command", command)
+    frozen = {"weak_mode": "blind", "route_len_per_pin": 130}
+    path = run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen)
+    assert path == tmp_path / "snap" / "ispd18_test1.weak.snap" and made == ["weak"]
+    run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen)
+    assert len(made) == 1
+    os.utime(path, (1000, 1000))  # older than the patch
+    run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen)
+    assert len(made) == 2
+    # weak now stands for another mode than the one the snapshot was made with
+    with pytest.raises(run_matrix.RunFailed, match="nearl"):
+        run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, {**frozen, "weak_mode": "nearl"})
+    assert len(made) == 3
+
+
+def test_snapshots_only(sandbox, monkeypatch):
+    made = stub_router(monkeypatch, good_report)
+    assert matrix("--snapshots-only") == 0
+    assert made == [] and not (sandbox / "runs").exists()
+
+
+def test_collect_maps_the_columns(sandbox, monkeypatch):
+    stub_router(monkeypatch, lambda c, n: {**good_report(c, n), **(
+        {"rr_s": 2.0 + 2 * c.rep, "maze_s": float(c.rep)} if c.router == "ss" else {})})
+    assert matrix(routers="ss,gamer", modes="timed,trace", repeats="2") == 0
+    code, rows, _ = table(sandbox)
+    assert code == 0
+    ss, gamer = rows["ss"], rows["gamer"]
+    assert (ss["design"], ss["init"], ss["n_timed"]) == ("ispd18_test1", "z", "2")
+    assert (float(ss["score"]), int(ss["disconnected_nets"])) == (100.0, 0)
+    assert (float(ss["rr_s_mean"]), float(ss["rr_s_std"])) == (5.0, pytest.approx(2**0.5))
+    assert (float(ss["maze_s_mean"]), float(ss["peak_gpu_mb"])) == (1.5, 3.0)
+    assert [ss[k] for k in ("nets_rerouted", "batches", "max_batch", "launches_total", "attachments",
+                            "dram_read_B", "dram_write_B", "dram_read_dense_B",
+                            "dram_write_dense_B", "nondeterministic")] == \
+        ["3", "2", "2", "30", "5", "11", "12", "13", "14", "0"]
+    assert float(gamer["rr_s_mean"]) == 1.5  # without the pattern routing iteration
+    assert [gamer[k] for k in ("nets_rerouted", "batches", "launches_total", "attachments",
+                               "maze_s_mean", "dram_read_B")] == ["3", "2", "40", "5", "", ""]
+    assert float(gamer["peak_gpu_mb"]) == 2.0
+    assert float(ss["trace_wall_s"]) > 0 and float(gamer["trace_wall_s"]) > 0
+    assert list(ss) == collect.COLUMNS
+
+
+def test_collect_flags_nondeterminism(sandbox, monkeypatch):
+    stub_router(monkeypatch, good_report)
+    assert matrix(routers="ss,gamer", repeats="2") == 0
+    for router in ("ss", "gamer"):
+        path = run_dir(sandbox, router, "timed_2") / "eval.json"
+        path.write_text(json.dumps({**EVAL, "score": 200.0}))
+    code, rows, text = table(sandbox)
+    assert code == 1 and "!nondeterministic" in text
+    assert rows["ss"]["nondeterministic"] == "!nondeterministic"
+    assert rows["gamer"]["nondeterministic"] == "1" and float(rows["gamer"]["score"]) == 150.0
+    # GAMER alone is not an error
+    for child in (run_dir(sandbox, "ss", "timed_2")).iterdir():
+        child.unlink()
+    code, rows, text = table(sandbox)
+    assert code == 0 and "!" not in text and rows["gamer"]["nondeterministic"] == "1"
+
+
+def test_collect_flags_another_solution_with_equal_quality(sandbox, monkeypatch):
+    stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "solution": f"routes {c.rep}"})
+    assert matrix(repeats="2") == 0
+    code, rows, _ = table(sandbox)
+    assert code == 1 and rows["ss"]["nondeterministic"] == "!nondeterministic"
+
+
+def test_collect_flags_a_trace_that_differs(sandbox, monkeypatch):
+    stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "solution": c.mode})
+    assert matrix(routers="ss,gamer", modes="timed,trace") == 0
+    code, rows, _ = table(sandbox)
+    assert code == 1 and rows["ss"]["nondeterministic"] == "!trace_differs"
+    assert rows["gamer"]["nondeterministic"] == "0"
+
+
+@pytest.mark.parametrize("argv", [
+    ["--designs", "nope", "--init", "z", "--routers", "ss", "--tag", "t"],
+    ["--designs", "dev", "--init", "z", "--routers", "nope", "--tag", "t"],
+    ["--designs", "dev", "--init", "z", "--routers", "ss", "--modes", "nope", "--tag", "t"],
+])
+def test_unknown_design_is_rejected(argv):
+    with pytest.raises(SystemExit):
+        run_matrix.main(argv)

@@ -189,3 +189,62 @@ def test_is_stale(tmp_path):
     assert not is_stale(target, [source])
     os.utime(source, (3000, 3000))
     assert is_stale(target, [source])
+
+
+# ---- the gate and frozen.json ----
+
+def gate(tmp_path, monkeypatch, frozen_data, worker, modes="blind"):
+    frozen = tmp_path / "frozen.json"
+    frozen.write_text(json.dumps(frozen_data))
+    monkeypatch.setattr(weak_gate, "FROZEN", frozen)
+    monkeypatch.setattr(weak_gate, "TABLE", tmp_path / "weak_gate.json")
+    monkeypatch.setattr(weak_gate, "launch", worker)
+    return frozen, lambda: weak_gate.main(["--modes", modes, "--gpu", "1"])
+
+
+def test_failed_gate_rerun_clears_the_weak_mode(tmp_path, monkeypatch, capsys):
+    frozen, run = gate(tmp_path, monkeypatch, {"weak_mode": "blind", "rounds": 5},
+                       fake_worker({"z": 1, "blind": 5}))
+    assert run() == 2
+    assert json.loads(frozen.read_text()) == {"weak_mode": None, "rounds": 5}
+    assert "weak_mode = null" in capsys.readouterr().out
+
+
+def test_crashed_gate_rerun_clears_the_weak_mode(tmp_path, monkeypatch, capsys):
+    def crash(design, init, rrr_iters, gpu):
+        raise RuntimeError("worker died")
+
+    frozen, run = gate(tmp_path, monkeypatch, {"weak_mode": "blind", "rounds": 5}, crash)
+    with pytest.raises(RuntimeError, match="worker died"):
+        run()
+    assert json.loads(frozen.read_text()) == {"weak_mode": None, "rounds": 5}
+    assert "weak_mode = null" in capsys.readouterr().out
+
+
+def test_gate_leaves_a_frozen_file_alone(tmp_path, monkeypatch, capsys):
+    def never(**kwargs):
+        raise AssertionError("measured although the result cannot be written")
+
+    data = {"weak_mode": "nearl", "frozen_commit": "abc123"}
+    frozen, run = gate(tmp_path, monkeypatch, data, never)
+    before = frozen.read_bytes()
+    assert run() == 2
+    assert frozen.read_bytes() == before
+    assert "frozen_commit" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("overflowing", ["z", "blind"])
+def test_gate_fails_on_a_route_buffer_overflow(overflowing, tmp_path, monkeypatch, capsys):
+    passing = fake_worker({"z": 1, "blind": 50})
+
+    def launch(design, init, rrr_iters, gpu):
+        result = passing(design, init, rrr_iters, gpu)
+        if init == overflowing and design == weak_gate.DESIGNS[1]:
+            result["route_buf_overflow"] = 3
+        return result
+
+    frozen, run = gate(tmp_path, monkeypatch, {"weak_mode": "blind"}, launch)
+    assert run() == 2
+    assert json.loads(frozen.read_text()) == {"weak_mode": None}
+    out = capsys.readouterr().out
+    assert "route_buf_overflow" in out and "PASS" not in out
