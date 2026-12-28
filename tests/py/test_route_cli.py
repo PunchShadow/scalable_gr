@@ -66,7 +66,11 @@ def test_edge_level_ripup_on_s1(tmp_path):
 
 
 def test_adaptive_boundary_on_s1(tmp_path):
-    path, params = s1_snap(tmp_path), tmp_path / "anbe.kv"
+    path, params = tmp_path / "s1.snap", tmp_path / "anbe.kv"
+    snap = synth.make_s1()
+    row = 2 * snap["N"] ** 2 + snap["N"]  # layer 2, y = 1; no net alone causes its overflow
+    snap["capacity"][row:row + 11] = 1
+    snapio.write_snapshot(path, snap)
     out = run_route(path, tmp_path / "o", ripup="edge", boundary="anbe", variant="full")
     summary = out["summary"]
     assert set(summary) == SUMMARY_KEYS

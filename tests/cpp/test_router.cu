@@ -486,6 +486,8 @@ TEST_CASE("adaptive boundaries route S1 in batches of disjoint boxes") {
         }
     };
     State st = stateFromS1();
+    for (int x = 0; x < 11; ++x)  // so that no net alone causes the overflow
+        st.snap.capacity[st.snap.grid.idx(2, x, 1)] = 1;
     const RouterSummary s = runRouter(st, o);
     REQUIRE(s.failed_nets == 0);
     REQUIRE(s.requeued == 0);

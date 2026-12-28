@@ -37,11 +37,14 @@ std::vector<cell_t> wireEdges(const NetRoute& route) {
     return edges;
 }
 
-float wireExcess(const State& state, const NetRoute& route) {
+float wireExcess(const Snapshot& snap, const Demand& demand, const std::vector<cell_t>& edges) {
     float excess = 0;
-    for (cell_t e : wireEdges(route))
-        excess += std::max(0.0f, wireDemand(state.snap, state.demand, e) - state.snap.capacity[e]);
+    for (cell_t e : edges) excess += std::max(0.0f, wireDemand(snap, demand, e) - snap.capacity[e]);
     return excess;
+}
+
+float wireExcess(const State& state, const NetRoute& route) {
+    return wireExcess(state.snap, state.demand, wireEdges(route));
 }
 
 RipupResult ripupNetLevel(State& state) {

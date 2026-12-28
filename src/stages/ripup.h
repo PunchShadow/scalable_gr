@@ -39,6 +39,8 @@ struct RipupResult {
 // The distinct wire edges of the route, ascending.
 std::vector<cell_t> wireEdges(const NetRoute& route);
 
+// The sum of max(0, demand - capacity) over the wire edges.
+float wireExcess(const Snapshot& snap, const Demand& demand, const std::vector<cell_t>& edges);
 // The overflow on the distinct wire edges of the route, under the state's demand.
 float wireExcess(const State& state, const NetRoute& route);
 

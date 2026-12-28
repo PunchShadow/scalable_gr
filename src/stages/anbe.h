@@ -39,7 +39,17 @@ using Margins = std::array<int, 4>;
 // its nets, and nothing else.
 State demandAndRoutes(const State& state);
 
-// The score of each side of each task's box. Of preRipup only the demand and the routes
+// Per task the factor 1 / max(1, rho / rhoStar), where rho is the overflow on the net's wire
+// edges before the rip-up over what is left of it without this one net: 0 if nothing is
+// left, or if there was none. Of preRipup only the demand and the routes are read.
+//
+// This is the project's reading of the paper, which has the term "suppress unnecessary
+// expansion when ripping up the net itself already releases sufficient routing resources"
+// and gives no formula for rho.
+std::vector<double> reliefFactors(const State& preRipup, const Snapshot& snap,
+                                  const std::vector<RerouteTask>& tasks, const AnbeParams& params);
+
+// The score of each side of each task's box, 0 where the relief factor is 0. Of preRipup only the demand and the routes
 // are read; see demandAndRoutes.
 std::vector<Severity> sideSeverity(const State& preRipup, const State& postRipup,
                                    const std::vector<RerouteTask>& tasks, const AnbeParams& params);

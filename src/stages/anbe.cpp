@@ -139,7 +139,8 @@ double escapeFactor(const Grid& g, const std::vector<float>& util, const Box& bo
 }
 
 // O_s / sum of O: the overflow on the net's wires before the rip-up, each edge given to the
-// side its midpoint points to from the centre of the box; the centre itself to R.
+// side its midpoint points to from the centre of the box; the centre itself to R. All 0
+// without overflow.
 std::array<double, 4> overflowShares(const Snapshot& snap, const Demand& before, const Box& box,
                                      const std::vector<cell_t>& wires) {
     const Grid& g = snap.grid;
@@ -159,7 +160,7 @@ std::array<double, 4> overflowShares(const Snapshot& snap, const Demand& before,
         shares[side] += over;
     }
     const double sum = shares[0] + shares[1] + shares[2] + shares[3];
-    for (double& share : shares) share = sum > 0 ? share / sum : 0.25;
+    for (double& share : shares) share = sum > 0 ? share / sum : 0;
     return shares;
 }
 
@@ -234,21 +235,41 @@ State demandAndRoutes(const State& state) {
     return copy;
 }
 
+std::vector<double> reliefFactors(const State& preRipup, const Snapshot& snap,
+                                  const std::vector<RerouteTask>& tasks, const AnbeParams& params) {
+    std::vector<double> factors;
+    factors.reserve(tasks.size());
+    Demand demand = preRipup.demand;  // without the net at hand
+    for (const RerouteTask& task : tasks) {
+        double factor = 0;
+        if (task.ovflBefore > 0) {
+            const NetRoute& route = preRipup.nets[task.net].route;
+            applyRoute(demand, route, -1);
+            const float others = wireExcess(snap, demand, wireEdges(route));
+            applyRoute(demand, route, +1);
+            if (others > 0)
+                factor = 1 / std::max(1.0, double(task.ovflBefore) / others / params.rhoStar);
+        }
+        factors.push_back(factor);
+    }
+    return factors;
+}
+
 std::vector<Severity> sideSeverity(const State& preRipup, const State& postRipup,
                                    const std::vector<RerouteTask>& tasks, const AnbeParams& params) {
     const Snapshot& snap = postRipup.snap;
     const Grid& g = snap.grid;
     const std::vector<float> util = utilisation(postRipup, tasks, params);
-    std::vector<Severity> result(tasks.size());
+    const std::vector<double> relief = reliefFactors(preRipup, snap, tasks, params);
+    std::vector<Severity> result(tasks.size(), Severity{});
     std::vector<float> scratch;
     for (std::size_t i = 0; i < tasks.size(); ++i) {
+        if (relief[i] == 0) continue;
         const RerouteTask& task = tasks[i];
         const std::vector<cell_t> wires = wireEdges(preRipup.nets[task.net].route);
         const double congested = congestion(g, util, task.box, params.pctl, scratch);
-        const double relief = task.ovflBefore / std::max(task.ovflAfter, 1e-6f);
         const double common = topologyFactor(task, params) *
-                              escapeFactor(g, util, task.box, wires, params) /
-                              std::max(1.0, relief / params.rhoStar);
+                              escapeFactor(g, util, task.box, wires, params) * relief[i];
         const std::array<double, 4> shares =
             overflowShares(snap, preRipup.demand, task.box, wires);
         for (int s = 0; s < 4; ++s) {
