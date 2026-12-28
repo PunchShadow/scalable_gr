@@ -81,7 +81,7 @@ __global__ void sourcesKernel(int32_t* dist, const cell_t* sources, int count) {
 __global__ void resetKernel(View v) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, layerSize = v.g.N * v.g.N;
     if (c >= v.g.cells()) return;
-    const int owner = v.owner[v.layerOwner(c / layerSize) + c % layerSize];
+    const int owner = v.layerOwner(c / layerSize)[c % layerSize];
     if (owner < 0) return;
     if (v.finished[owner] || v.dist[c] > 0) v.dist[c] = INF_DIST;
     v.prev[c] = c;
@@ -136,11 +136,12 @@ __device__ __forceinline__ Carry join(const Carry& first, const Carry& second) {
 template <bool COUNTING>
 __global__ void sweepKernel(View v, const int64_t* prefix, int firstLayer, int layerStep) {
     __shared__ Carry up[SWEEP_THREADS], down[SWEEP_THREADS];
-    const RowRun r = rowRun(v, firstLayer, layerStep);
-    if (r.len == 0) return;  // the whole block
+    const int l = layerOfBlock(firstLayer, layerStep);
+    if (!blockHasRow(v.g, l)) return;
+    const RowRun r = rowRun(v, l);
     const int t = threadIdx.x, len = r.len, lo = r.lo, n = r.n;
     const cell_t first = r.first;
-    const int32_t* owner = v.owner + r.owner;
+    const int32_t* owner = r.owner;
 
     int32_t old[MAX_RUN];
     int64_t pos[MAX_RUN];

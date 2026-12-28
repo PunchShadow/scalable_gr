@@ -8,11 +8,12 @@ namespace sgr {
 namespace {
 
 __global__ void referenceKernel(View v, const int64_t* prefix, int firstLayer, int layerStep) {
-    const RowRun r = rowRun(v, firstLayer, layerStep);
+    const int l = layerOfBlock(firstLayer, layerStep);
+    if (!blockHasRow(v.g, l)) return;
+    const RowRun r = rowRun(v, l);
     for (int k = 0; k < r.n; ++k) {
         // never true, which the compiler does not know: it has to load both values in full
-        const bool impossible =
-            (v.owner[r.owner + k] == INT32_MIN) | (prefix[r.first + k] == INT64_MIN);
+        const bool impossible = (r.owner[k] == INT32_MIN) | (prefix[r.first + k] == INT64_MIN);
         v.dist[r.first + k] += impossible;
     }
 }

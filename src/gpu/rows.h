@@ -22,30 +22,36 @@ struct View {
     int32_t *dist, *prev;
     int64_t* counts;  // D and ties
 
-    // Where the owners of a layer's cells begin; they go by index within the layer.
-    __device__ __forceinline__ int layerOwner(int l) const {
-        return g.vertical(l) ? g.N * g.N : 0;
+    // The owners of a layer's cells, by index within the layer.
+    __device__ __forceinline__ const int32_t* layerOwner(int l) const {
+        return owner + (g.vertical(l) ? g.N * g.N : 0);
     }
 };
 
 // One block per row (blockIdx.x) and layer (blockIdx.y); each thread takes up to MAX_RUN
-// consecutive cells.
+// consecutive cells. A kernel returns first of all if its block has no row: folding that
+// case into RowRun as an empty run made the sweep kernel 5 % slower.
+__device__ __forceinline__ int layerOfBlock(int firstLayer, int layerStep) {
+    return firstLayer + blockIdx.y * layerStep;
+}
+
+__device__ __forceinline__ bool blockHasRow(const Grid& g, int l) {
+    return static_cast<int>(blockIdx.x) < g.acrossLen(l);
+}
+
 struct RowRun {
-    int len;       // of the row, 0 for a block without a row
-    int lo, n;     // the thread's cells
-    cell_t first;  // the cell at lo
-    int owner;     // index of its owner. No pointer: with a null one for no row, the compiler
-                   // would fall back to generic instead of global loads
+    int len;               // of the row
+    int lo, n;             // the thread's cells
+    cell_t first;          // the cell at lo
+    const int32_t* owner;  // of the cell at lo
 };
 
-__device__ __forceinline__ RowRun rowRun(const View& v, int firstLayer, int layerStep) {
+__device__ __forceinline__ RowRun rowRun(const View& v, int l) {
     const Grid& g = v.g;
-    const int l = firstLayer + blockIdx.y * layerStep, row = blockIdx.x;
-    if (row >= g.acrossLen(l)) return {0, 0, 0, 0, 0};
+    const int row = blockIdx.x, t = threadIdx.x;
     const int len = g.alongLen(l), run = (len + SWEEP_THREADS - 1) / SWEEP_THREADS;
-    const int lo = min(static_cast<int>(threadIdx.x) * run, len);
-    return {len, lo, min(run, len - lo), l * g.N * g.N + row * g.N + lo,
-            v.layerOwner(l) + row * g.N + lo};
+    const int lo = min(t * run, len), n = min(run, len - lo);
+    return {len, lo, n, l * g.N * g.N + row * g.N + lo, v.layerOwner(l) + row * g.N + lo};
 }
 
 // The blocks for the wire layers firstLayer, firstLayer + layerStep, ...
