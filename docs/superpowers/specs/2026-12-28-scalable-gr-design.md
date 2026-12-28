@@ -107,7 +107,7 @@ scalable-gr/
 
 1. **初始解開關 `init`**
    - `z`：原生 Z-shape pattern routing。
-   - `weak`：刻意弱化的初始解，讓 R&R 工作量接近論文 Table I 的量級。首選做法是「iter 0 不計 wire 壅塞成本」（`setUnitVioCost` 的折扣設 0）。次選是把 `cudaPatternRouteParallel` 的轉折候選限制在離角落 1 格的位置；這個 kernel 排除了第一段或第三段長度為 0 的走法，純 L-shape 表達不出來。兩者可以單用或合用，也可以用其他只改 pattern routing 的手段；報告裡寫明用了什麼。
+   - `weak`：刻意弱化的初始解，讓 R&R 工作量接近論文 Table I 的量級。首選做法是「iter 0 不計 wire 壅塞成本」（`setUnitVioCost` 的折扣設 0，模式名 `blind`）。另一個做法是限制 `cudaPatternRouteParallel` 的轉折位置（`nearl`：只取離角落 1 格的候選），實測太溫和，達不到門檻。兩者可以單用或合用，也可以用其他只改 pattern routing 的手段；報告裡寫明用了什麼。
    - `weak` 不可以改 capacity、grid 或 netlist。
    - 通過門檻：三個開發集設計上，pattern routing 後的 overflow net 數都至少是 GGR 實際繞線 net 數的 20%（論文 Table I 的比例是 11–56%）。達不到就停下來回報，不要開跑完整集。
 2. **快照匯出**：iter 0 結束後寫出 §6.2 的快照。
@@ -299,6 +299,13 @@ evaluator 是單一 Python 程式，輸入快照與解答檔，兩個 router 都
 2026-12-28，寫實作計畫（`docs/superpowers/plans/2026-12-28-scalable-gr.md`）時的發現：
 
 - 冒煙測試加上 `ispd19_test3`（§7、§9）。`ispd18_test1` 原生初始解的 overflow net 數是 0，maze 階段不會執行。
-- `weak` 的首選做法改成「iter 0 不計 wire 壅塞成本」（§6.1）。原本首選的純 L-shape 在 `cudaPatternRouteParallel` 裡表達不出來。
+- `weak` 的首選做法改成「iter 0 不計 wire 壅塞成本」（§6.1）。當時的理由是「純 L-shape 在 `cudaPatternRouteParallel` 裡表達不出來」，這個說法不對（中段長度為 0 就是 L-shape），見下一則。
 - score 的算式定案（§6.5）。
 - 專案目錄已整理過：原生 GAMER 的結果在 `results_old/gamer_iccad2019/`，`results/` 指向 `/disk_249a/PunchShadow/gr/results/`（§1）。
+
+2026-12-28，Task 5 的量測結果（`work/weak_gate.json`）：
+
+- `weak` 定為 `blind`。pattern routing 後的 overflow net 數占 GGR 實際繞線 net 數的比例，依 `ispd18_test5`、`ispd19_test9`、`ispd19_test9_metal5` 的順序：原生 `z` 是 1.2%、0.2%、3.3%；`blind` 是 98.0%、83.1%、82.6%；只限制轉折位置的 `nearl` 是 1.7%、0.4%、4.3%。
+- `blind` 的 overflow net 數是 37,826、716,872、712,669，分別是論文 Table I（36,812、336,227、341,262）的 1.03、2.13、2.09 倍，量級相符。比例高是因為 GGR 先排除了 `noroute` 的 net，分母比論文小。沒有另外加中間強度的模式。
+- 限制轉折位置的做法（含純 L-shape）不採用，原因是太溫和，不是表達不出來。
+

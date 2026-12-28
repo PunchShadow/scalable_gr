@@ -40,7 +40,7 @@ spec §11 留給實作者、或 spec 沒寫到而本計畫定下來的事：
 8. backtrace 與 commit 在 GPU 上做（每條 net 一個 thread），CPU 只下載每條 net 的精簡路徑。
 9. `dist` 用 `int32`，`INF_DIST = 1'000'000'000`；候選值用 `int64` 計算，達到 `INF_DIST` 就捨棄。prefix 用 `int64`。
 10. 冒煙測試多加 `ispd19_test3`。原因：`ispd18_test1` 在原生 Z-shape 下 overflow net 數是 0，maze 階段完全不會執行。
-11. `weak` 的首選改為「iter 0 不計 wire 壅塞成本」（`blind`）。原因：`cudaPatternRouteParallel` 排除了第一段或第三段長度為 0 的走法，純 L-shape 在這個 kernel 裡表達不出來；次選是「轉折只取離角落 1 格的候選」（`nearl`）。
+11. `weak` 的首選改為「iter 0 不計 wire 壅塞成本」（`blind`）；次選是「轉折只取離角落 1 格的候選」（`nearl`）。Task 5 實測後定為 `blind`：`nearl` 太溫和（0.4–4.3%），`blind` 的 overflow net 數是論文 Table I 的 1.03–2.13 倍。（原先寫的理由「純 L-shape 在這個 kernel 裡表達不出來」不正確，中段長度為 0 即可。）
 
 （第 10、11 點同步寫回 spec §6.1、§7、§9。）
 
