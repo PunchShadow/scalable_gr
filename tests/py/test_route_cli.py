@@ -142,6 +142,8 @@ def test_route_cli_usage_error(tmp_path):
     ("--dump-batch", "last", "--dump-batch must be"),
     ("--dump-batch", "first,,1:0", "--dump-batch must be"),
     ("--dump-batch", "1:0,", "--dump-batch must be"),
+    ("--dump-batch", "1:0x", "--dump-batch must be"),
+    ("--dump-batch", "1:0;", "--dump-batch must be"),
     ("--ripup", "all", "--ripup must be"),
     ("--boundary", "pad=x", "--boundary must be"),
     ("--mode", "fast", "--mode must be"),

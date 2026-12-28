@@ -204,6 +204,48 @@ def test_replay_invalid_dumps(tmp_path, dump):
         rejected("" if name == "ebox" else name)  # the engine finds boxes outside the layout
 
 
+def without_steps(sections, tasks):
+    """The changes that take the attachment steps out of a dump, and all tasks unless `tasks`."""
+    none, offsets = b"", np.zeros(1, "<i4").tobytes()
+    changed = dict(dist_hash=none, path_off=offsets, path_cell=none)
+    if tasks:  # each net keeps its first terminal only, so that nothing is left to attach
+        first = ints(sections, "net_term_off")[:-1]
+        begin = ints(sections, "term_cell_off")
+        cells = [ints(sections, "term_cell")[begin[t]:begin[t + 1]] for t in first]
+        changed.update(net_term_off=np.arange(len(first) + 1, dtype="<i4").tobytes(),
+                       term_cell_off=np.cumsum([0] + [len(c) for c in cells], dtype="<i4").tobytes(),
+                       term_cell=np.concatenate(cells).tobytes())
+    else:
+        changed.update({name: none for name in ("net_id", "box", "ebox", "retries", "exclusive",
+                                                "term_cell")},
+                       net_term_off=offsets, term_cell_off=offsets)
+    return changed
+
+
+@pytest.mark.parametrize("tasks, message", [(False, "no task"), (True, "no attachment step")])
+@pytest.mark.parametrize("action", ["--verify", "--check-cpu", "--repeat"])
+def test_replay_rejects_a_dump_with_nothing_to_do(tmp_path, dump, tasks, message, action):
+    _, sections = snapio.read_container(dump)
+    path = rewrite(dump, tmp_path / "empty.dump", **without_steps(sections, tasks))
+    done = run_replay(path, action, *([2] if action == "--repeat" else []))
+    assert done.returncode == 2 and str(path) in done.stderr and message in done.stderr
+
+
+@pytest.mark.parametrize("action", ["--verify", "--check-cpu", "--repeat"])
+def test_replay_that_stalls_early_fails(tmp_path, dump, action):
+    """Without rounds no path can leave its stack: all nets stall in the first step."""
+    _, sections = snapio.read_container(dump)
+    stored = len(sections["dist_hash"]) // 8
+    assert stored > 1
+    meta = sections["meta"].replace(b"rounds=5", b"rounds=0")
+    path = rewrite(dump, tmp_path / "stall.dump", meta=meta)
+    done = run_replay(path, action, *([2] if action == "--repeat" else []))
+    assert done.returncode == 1, done.stderr
+    if action != "--verify":  # which stops at the first difference
+        assert f"1 attachment steps instead of {stored}" in done.stderr
+    assert done.stdout == ""
+
+
 def test_replay_usage_errors(tmp_path, dump):
     for args in ([], ["--repeat", 0], ["--repeat"], ["--verify", "--out", tmp_path / "x.json"],
                  ["--verify", "--verify"], ["--quick"]):
@@ -218,6 +260,9 @@ def test_isolation_on_real_batch(tmp_path, snap_ispd19_test3_z):
     run_route(snap_ispd19_test3_z, tmp_path / "o", ripup="net", boundary="pad=0",
               dump_batch="largest")
     (dump,) = (tmp_path / "o").glob("batch_*.dump")
+    _, sections = snapio.read_container(dump)
+    # otherwise there would be no isolation to check
+    assert len(ints(sections, "net_id")) > 1 and len(sections["dist_hash"]) // 8 > 1
     for check in ("--verify", "--check-cpu"):
         done = run_replay(dump, check)
         assert done.returncode == 0, done.stderr

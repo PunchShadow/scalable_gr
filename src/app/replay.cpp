@@ -29,9 +29,19 @@ double millisSince(Clock::time_point start) {
 
 // The replay does not give what it should.
 struct Mismatch : std::runtime_error {
+    using std::runtime_error::runtime_error;
     Mismatch(std::size_t step, const std::string& what)
         : std::runtime_error("attachment " + std::to_string(step) + ": " + what) {}
 };
+
+// A replay that ends early or late has not done the stored work, and one without steps has
+// compared nothing.
+void requireAllSteps(std::size_t ran, const BatchDump& dump) {
+    const std::size_t stored = dump.distHash.size();
+    if (ran == 0 || ran != stored)
+        throw Mismatch("the batch took " + std::to_string(ran) + " attachment steps instead of " +
+                       std::to_string(stored));
+}
 
 std::vector<const RerouteTask*> pointersTo(const std::vector<RerouteTask>& tasks) {
     std::vector<const RerouteTask*> pointers;
@@ -76,6 +86,7 @@ void verify(Engine& engine, const BatchDump& dump) {
             requireSamePath(step, dump.tasks[outcome.task].net, dump.paths.at(next++),
                             outcome.path);
     }
+    requireAllSteps(step, dump);
     std::fprintf(stderr, "verify: %zu attachment steps and %zu paths are as stored\n", step, next);
 }
 
@@ -100,6 +111,7 @@ void checkCpu(Engine& engine, const BatchDump& dump) {
         for (const AttachOutcome& outcome : outcomes)
             finished[outcome.task] = outcome.finished || outcome.stalled;
     }
+    requireAllSteps(step, dump);
     std::fprintf(stderr,
                  "check-cpu: %zu net-steps in %zu attachment steps equal the reference (%.1f s)\n",
                  netSteps, step, millisSince(start) / 1e3);
@@ -109,13 +121,15 @@ void checkCpu(Engine& engine, const BatchDump& dump) {
 std::string repeat(Engine& engine, const BatchDump& dump, int count) {
     const std::vector<const RerouteTask*> tasks = pointersTo(dump.tasks);
     std::vector<double> wall;
+    std::size_t steps = 0;  // of each repetition
     engine.synchronize();
     for (int i = 0; i < count; ++i) {
         const Clock::time_point start = Clock::now();
         engine.beginBatch(tasks);
-        while (!engine.batchDone()) engine.attachStep();
+        for (steps = 0; !engine.batchDone(); ++steps) engine.attachStep();
         engine.synchronize();
         wall.push_back(millisSince(start));
+        requireAllSteps(steps, dump);
     }
     double mean = 0, squares = 0;
     for (double t : wall) mean += t / count;
@@ -124,7 +138,7 @@ std::string repeat(Engine& engine, const BatchDump& dump, int count) {
     for (double t : wall) list += (list.empty() ? "" : ", ") + std::to_string(t);
     return "{\"wall_ms\": [" + list + "], \"mean_ms\": " + std::to_string(mean) +
            ", \"std_ms\": " + std::to_string(count > 1 ? std::sqrt(squares / (count - 1)) : 0) +
-           ", \"attachments\": " + std::to_string(dump.distHash.size()) +
+           ", \"attachments\": " + std::to_string(steps) +
            ", \"nets\": " + std::to_string(dump.tasks.size()) + "}\n";
 }
 

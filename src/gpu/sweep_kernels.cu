@@ -11,6 +11,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+
 #include "gpu/engine.h"
 
 namespace sgr {

@@ -186,7 +186,9 @@ TEST_CASE("loadCosts rebuilds the prefix, on rows longer than a block") {
     // the device-wide figure covers the buffers, all of which are live
     e.sampleMemory();
     REQUIRE(e.counters().bytesAllocated == e.counters().peakBytes);
-    REQUIRE(e.counters().peakBytes >= 10u * 4 * g.cells());  // 8 arrays of 4 bytes, one of 8
+    // on every cell 10 arrays of 4 bytes and one of 8; on every (x, y) two owners of 4 bytes and
+    // a flag; two counters
+    REQUIRE(e.counters().peakBytes == 48u * g.cells() + 9u * g.N * g.N + 16);
     // The figure is device-wide: another process that frees or allocates memory on this
     // GPU during the test disturbs it, hence the generous margin.
     REQUIRE(e.peakGpuBytes() >= e.counters().peakBytes / 2);

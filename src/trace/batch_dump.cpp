@@ -221,6 +221,7 @@ BatchDump readBatchDump(const std::string& path) {
 
     const std::vector<int32_t> nets = r.array<int32_t>("net_id");
     const std::size_t count = nets.size();
+    if (count == 0) r.fail("net_id", "is empty: the dump has no task");
     const std::vector<int32_t> boxes = r.array("box", 4 * count);
     const std::vector<int32_t> eboxes = r.array("ebox", 4 * count);
     const std::vector<int32_t> retries = r.array("retries", count);
@@ -244,6 +245,7 @@ BatchDump readBatchDump(const std::string& path) {
     }
 
     d.distHash = r.array<uint64_t>("dist_hash");
+    if (d.distHash.empty()) r.fail("dist_hash", "is empty: the dump has no attachment step");
     const Csr paths = r.cells("path_off", "path_cell", g);
     for (std::size_t i = 0; i < paths.size(); ++i) d.paths.push_back(paths.list(i));
     if (!pathsFit(d)) r.fail("dist_hash", "and the paths do not fit the nets");

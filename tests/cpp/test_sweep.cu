@@ -141,11 +141,14 @@ Case s1Case() {
     return c;
 }
 
-void randomCosts(Case& c, std::mt19937& rng, int maxWire, int maxVia) {
+// Edges of least..maxWire and vias of least..maxVia. The router's costs are at least 1, but
+// loadCosts takes zeros as well.
+void randomCosts(Case& c, std::mt19937& rng, int maxWire, int maxVia, int least = 1) {
     c.cost.resize(c.g.cells());
     c.viaCost.resize(c.g.cells());
-    for (int32_t& v : c.cost) v = below(rng, 20) == 0 ? GGR_INF_COST : 1 + below(rng, maxWire);
-    for (int32_t& v : c.viaCost) v = 1 + below(rng, maxVia);
+    for (int32_t& v : c.cost)
+        v = below(rng, 20) == 0 ? GGR_INF_COST : least + below(rng, maxWire - least + 1);
+    for (int32_t& v : c.viaCost) v = least + below(rng, maxVia - least + 1);
 }
 
 void randomSources(Case& c, std::mt19937& rng, int maxPerBox) {
@@ -284,10 +287,12 @@ TEST_CASE("random multi-box equivalence") {
     std::mt19937 rng(11);
     int64_t reached = 0, owned = 0;
     std::size_t boxes = 0;
+    int kinds[2][2] = {};  // trials by m1dir and whether the rows are padded
     for (int trial = 0; trial < 20; ++trial) {
         const int X = 8 + below(rng, 53), Y = 8 + below(rng, 53);
-        const int N = std::max(X, Y) + (trial % 4 < 2 ? 0 : 1 + below(rng, 8));
+        const int padding = below(rng, 2) ? 1 + below(rng, 8) : 0, N = std::max(X, Y) + padding;
         const Grid g{trial % 2 ? 9 : 5, X, Y, N, trial / 2 % 2};
+        ++kinds[g.m1dir][padding > 0];
         const Case c = randomCase(rng, g, std::vector<int>{1, 3, 5}[trial % 3]);
         INFO("trial " << trial << " X " << X << " Y " << Y << " N " << N);
         const Field gpu = runGpu(c, false);
@@ -298,6 +303,8 @@ TEST_CASE("random multi-box equivalence") {
             owned += int64_t{g.L} * (b.ux - b.lx + 1) * (b.uy - b.ly + 1);
         boxes += c.boxes.size();
     }
+    for (const auto& ofDirection : kinds)
+        for (int trials : ofDirection) REQUIRE(trials > 0);
     REQUIRE(boxes > 40);
     CAPTURE(boxes, owned, reached);
     REQUIRE(owned > 30000);
@@ -313,7 +320,7 @@ TEST_CASE("touching boxes and boxes at the end of the storage row") {
             Case c;
             c.g = g;
             c.rounds = 3;
-            randomCosts(c, rng, 3, 4);  // small costs: many ties
+            randomCosts(c, rng, 3, 4, 0);  // small costs: many ties
             tilingBoxes(c, width, height);
             randomSources(c, rng, 2);
             INFO("N " << g.N << " tiles " << width << " x " << height);
@@ -366,7 +373,7 @@ TEST_CASE("trace and timed modes agree; D is exact") {
     for (int trial = 0; trial < 8; ++trial) {
         const Grid g{trial % 2 ? 9 : 5, 24, 20 + trial, trial % 4 < 2 ? 32 : 27, trial / 2 % 2};
         Case c = randomCase(rng, g, 1 + trial % 3);
-        if (trial >= 4) randomCosts(c, rng, 3, 3);  // many ties
+        if (trial >= 4) randomCosts(c, rng, 3, 3, 0);  // many ties
         INFO("trial " << trial);
         std::vector<StepStat> stats;
         const Field traced = runGpu(c, true, &stats);
@@ -380,6 +387,35 @@ TEST_CASE("trace and timed modes agree; D is exact") {
     }
     REQUIRE(totalD > 1000);
     REQUIRE(totalTies > 1000);
+}
+
+TEST_CASE("trace mode on rows longer than one cell per thread") {
+    std::mt19937 rng(17);
+    for (const auto& [width, height] : std::vector<std::pair<int, int>>{{1000, 1000}, {47, 61}}) {
+        Case c;
+        c.g = {5, 300, 290, 304, 0};
+        c.rounds = 2;
+        randomCosts(c, rng, 3, 3, 0);
+        tilingBoxes(c, width, height);
+        for (std::size_t i = 1; i < c.boxes.size(); i += 2)  // leaves cells without an owner
+            c.boxes.erase(c.boxes.begin() + i);
+        randomSources(c, rng, 40);
+        INFO("tiles " << width << " x " << height);
+        std::vector<StepStat> stats;
+        const Field traced = runGpu(c, true, &stats);
+        requireSame(traced, runCpu(c));
+        requireStatsMatch(c, stats);
+        for (char axis : {'H', 'V', 'Z'}) {
+            int64_t D = 0, ties = 0;
+            for (const StepStat& s : stats) {
+                D += s.axis == axis ? s.D : 0;
+                ties += s.axis == axis ? s.ties : 0;
+            }
+            INFO("axis " << axis);
+            REQUIRE(D > 1000);
+            REQUIRE(ties > 1000);
+        }
+    }
 }
 
 TEST_CASE("launch counters of the two modes and the round override") {

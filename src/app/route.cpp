@@ -26,7 +26,11 @@ void setDumpBatches(RouterOptions& o, const std::string& text) {
         at = stop;
         return error == std::errc() && value >= 0;
     };
-    const auto skip = [&](char c) { return at != end && *at++ == c; };
+    const auto skip = [&](char c) {
+        const bool found = at != end && *at == c;
+        at += found;
+        return found;
+    };
     const auto word = [&](const std::string& name) {
         const bool found = std::string(at, std::find(at, end, ',')) == name;
         if (found) at += name.size();
