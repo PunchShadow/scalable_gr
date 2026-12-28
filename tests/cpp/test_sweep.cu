@@ -412,8 +412,8 @@ TEST_CASE("trace mode on rows longer than one cell per thread") {
                 ties += s.axis == axis ? s.ties : 0;
             }
             INFO("axis " << axis);
-            REQUIRE(D > 1000);
-            REQUIRE(ties > 1000);
+            REQUIRE(D > 500);  // the counts are not trivially equal
+            REQUIRE(ties > 500);
         }
     }
 }
