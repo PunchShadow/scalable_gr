@@ -1,0 +1,330 @@
+diff --git a/cpp_to_py/gpugr/PyBindCppMain.cpp b/cpp_to_py/gpugr/PyBindCppMain.cpp
+index 23f1be6..3e9519f 100644
+--- a/cpp_to_py/gpugr/PyBindCppMain.cpp
++++ b/cpp_to_py/gpugr/PyBindCppMain.cpp
+@@ -38,6 +38,22 @@ bool loadGRParams(const pybind11::dict& kwargs) {
+         gr::grSetting.routeGuideFile = kwargs["route_guide"].cast<std::string>();
+     }
+ 
++    if (kwargs.contains("sgr_design")) {
++        gr::grSetting.sgrDesign = kwargs["sgr_design"].cast<std::string>();
++    }
++
++    if (kwargs.contains("sgr_snapshot_out")) {
++        gr::grSetting.sgrSnapshotOut = kwargs["sgr_snapshot_out"].cast<std::string>();
++    }
++
++    if (kwargs.contains("sgr_solution_out")) {
++        gr::grSetting.sgrSolutionOut = kwargs["sgr_solution_out"].cast<std::string>();
++    }
++
++    if (kwargs.contains("sgr_summary_out")) {
++        gr::grSetting.sgrSummaryOut = kwargs["sgr_summary_out"].cast<std::string>();
++    }
++
+     return true;
+ }
+ 
+diff --git a/cpp_to_py/gpugr/db/GRSetting.cpp b/cpp_to_py/gpugr/db/GRSetting.cpp
+index d6c90c6..a7f20ef 100644
+--- a/cpp_to_py/gpugr/db/GRSetting.cpp
++++ b/cpp_to_py/gpugr/db/GRSetting.cpp
+@@ -12,6 +12,11 @@ void GRSetting::reset() {
+     rrrIters = 0;
+ 
+     routeGuideFile = ""; 
++
++    sgrDesign = "";
++    sgrSnapshotOut = "";
++    sgrSolutionOut = "";
++    sgrSummaryOut = "";
+ }
+ 
+ GRSetting grSetting;
+diff --git a/cpp_to_py/gpugr/db/GRSetting.h b/cpp_to_py/gpugr/db/GRSetting.h
+index b1a5c3a..a636d25 100644
+--- a/cpp_to_py/gpugr/db/GRSetting.h
++++ b/cpp_to_py/gpugr/db/GRSetting.h
+@@ -18,6 +18,12 @@ public:
+ 
+     std::string routeGuideFile = "";
+ 
++    // 4. scalable-gr measurement; an empty path means no export
++    std::string sgrDesign = "";
++    std::string sgrSnapshotOut = "";
++    std::string sgrSolutionOut = "";
++    std::string sgrSummaryOut = "";
++
+     void reset();
+ };
+ 
+diff --git a/cpp_to_py/gpugr/gr/GPURouter.cu b/cpp_to_py/gpugr/gr/GPURouter.cu
+index 1f3d87f..eaa8b5d 100644
+--- a/cpp_to_py/gpugr/gr/GPURouter.cu
++++ b/cpp_to_py/gpugr/gr/GPURouter.cu
+@@ -962,4 +962,15 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
+     delete[] routesCPU;
+ }
+ 
++void GPURouter::downloadState(std::vector<int> &wiresOut, std::vector<int> &viasOut, std::vector<int> &ovflNet) {
++    const size_t gridGraphSize = LAYER * N * N;
++    wiresOut.resize(gridGraphSize);
++    viasOut.resize(gridGraphSize);
++    cudaMemcpy(wiresOut.data(), wires, gridGraphSize * sizeof(int), cudaMemcpyDeviceToHost);
++    cudaMemcpy(viasOut.data(), vias, gridGraphSize * sizeof(int), cudaMemcpyDeviceToHost);
++    cudaDeviceSynchronize();
++    ovflNet.resize(NET_NUM);
++    for(int netId = 0; netId < NET_NUM; netId++) ovflNet[netId] = isOverflowNet[netId] ? 1 : 0;
++}
++
+ }  // namespace gr
+\ No newline at end of file
+diff --git a/cpp_to_py/gpugr/gr/GPURouter.h b/cpp_to_py/gpugr/gr/GPURouter.h
+index ecc73f6..70b4fd4 100644
+--- a/cpp_to_py/gpugr/gr/GPURouter.h
++++ b/cpp_to_py/gpugr/gr/GPURouter.h
+@@ -27,6 +27,8 @@ public:
+                 const std::vector<float> &fix);
+     void setFromNets(std::vector<GrNet> &nets, int numPlPin_);
+     void setToNets(std::vector<GrNet> &nets);
++    // Current demand (L*N*N each) and the 0/1 overflow mark per net of the last route().
++    void downloadState(std::vector<int> &wires, std::vector<int> &vias, std::vector<int> &ovflNet);
+     void route(std::vector<GrNet> &nets, int iterleft);
+     void setUnitViaMultiplier(float w);
+     void setUnitVioCost(std::vector<float>& cost, float discount);
+diff --git a/cpp_to_py/gpugr/gr/RouteForce.cpp b/cpp_to_py/gpugr/gr/RouteForce.cpp
+index a288ebf..1d76dcc 100644
+--- a/cpp_to_py/gpugr/gr/RouteForce.cpp
++++ b/cpp_to_py/gpugr/gr/RouteForce.cpp
+@@ -2,6 +2,7 @@
+ #include "common/db/Database.h"
+ #include "io_parser/gp/GPDatabase.h"
+ #include "gpugr/db/GRDatabase.h"
++#include "SgrIO.h"
+ 
+ namespace gr {
+ 
+@@ -57,8 +58,20 @@ void RouteForce::run_ggr() {
+         tot_time += T.elapsed();
+         logger.info("##### GPU Routing Iter: %d Time: %.4f #####", iter, T.elapsed());
+         // break;
++        if (iter == 0 && (grSetting.sgrSnapshotOut != "" || grSetting.sgrSummaryOut != "")) {
++            SgrState state;
++            router.downloadState(state.wires, state.vias, state.ovflNet);
++            const uint64_t hash = state.hash();
++            logger.info("SGR pr_state_hash=%016lx", hash);
++            if (grSetting.sgrSnapshotOut != "") {
++                router.setToNets(grdb.grNets);
++                sgrWriteSnapshot(grSetting.sgrSnapshotOut, grdb, state, "z", _unitViaCost, _unitShortVioCost);
++            }
++            if (grSetting.sgrSummaryOut != "") sgrWriteSummary(grSetting.sgrSummaryOut, hash);
++        }
+     }
+     router.setToNets(grdb.grNets);
++    if (grSetting.sgrSolutionOut != "") sgrWriteSolution(grSetting.sgrSolutionOut, grdb);
+     logger.info("Total GPU Routing time: %.4f", tot_time);
+ 
+     if (grSetting.routeGuideFile != "") {
+diff --git a/cpp_to_py/gpugr/gr/SgrIO.cpp b/cpp_to_py/gpugr/gr/SgrIO.cpp
+new file mode 100644
+index 0000000..8d729a5
+--- /dev/null
++++ b/cpp_to_py/gpugr/gr/SgrIO.cpp
+@@ -0,0 +1,155 @@
++#include "SgrIO.h"
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <stdexcept>
++
++#include "gpugr/db/GRDatabase.h"
++#include "sgr_container.h"
++
++namespace gr {
++namespace {
++
++std::string formatNumber(int v) { return std::to_string(v); }
++
++std::string formatNumber(float v) {
++    char buf[40];
++    std::snprintf(buf, sizeof buf, "%.9g", static_cast<double>(v));
++    return buf;
++}
++
++std::string formatNumber(double v) {
++    char buf[40];
++    std::snprintf(buf, sizeof buf, "%.17g", v);
++    return buf;
++}
++
++template <class T>
++std::string formatList(const std::vector<T>& values) {
++    std::string out;
++    for (size_t i = 0; i < values.size(); ++i) {
++        if (i) out += ',';
++        out += formatNumber(values[i]);
++    }
++    return out;
++}
++
++template <class T>
++sgr::Section section(const char* name, const std::vector<T>& values) {
++    static_assert(sizeof(T) == 4, "sections hold float32 or int32");
++    sgr::Section s{name, std::vector<char>(values.size() * sizeof(T))};
++    if (!values.empty()) std::memcpy(s.data.data(), values.data(), s.data.size());
++    return s;
++}
++
++sgr::Section metaSection(const std::string& text) { return {"meta", std::vector<char>(text.begin(), text.end())}; }
++
++// Routes exactly as setToNets stored them: no merging, same order.
++void appendRoutes(std::vector<sgr::Section>& sections, std::vector<GrNet>& nets) {
++    std::vector<int> wireOff{0}, wireSeg, viaOff{0}, viaCell;
++    for (GrNet& net : nets) {
++        const std::vector<int>&w = net.getWires(), &v = net.getVias();
++        wireSeg.insert(wireSeg.end(), w.begin(), w.end());
++        viaCell.insert(viaCell.end(), v.begin(), v.end());
++        wireOff.push_back(static_cast<int>(wireSeg.size() / 2));
++        viaOff.push_back(static_cast<int>(viaCell.size()));
++    }
++    sections.push_back(section("net_wire_off", wireOff));
++    sections.push_back(section("wire_seg", wireSeg));
++    sections.push_back(section("net_via_off", viaOff));
++    sections.push_back(section("via_cell", viaCell));
++}
++
++uint64_t fnv1a(uint64_t hash, const std::vector<int>& values) {
++    const auto* bytes = reinterpret_cast<const unsigned char*>(values.data());
++    for (size_t i = 0; i < values.size() * sizeof(int); ++i) hash = (hash ^ bytes[i]) * 1099511628211ULL;
++    return hash;
++}
++
++}  // namespace
++
++uint64_t SgrState::hash() const { return fnv1a(fnv1a(14695981039346656037ULL, wires), vias); }
++
++void sgrWriteSnapshot(const std::string& path,
++                      GRDatabase& grdb,
++                      const SgrState& state,
++                      const std::string& init,
++                      float unitViaCost,
++                      const std::vector<float>& unitShortVioCost) {
++    std::string meta;
++    const auto put = [&](const char* key, const std::string& value) { meta += std::string(key) + '=' + value + '\n'; };
++    put("design", grSetting.sgrDesign);
++    put("init", init);
++    put("L", formatNumber(grdb.nLayers));
++    put("X", formatNumber(grdb.xSize));
++    put("Y", formatNumber(grdb.ySize));
++    put("N", formatNumber(grdb.nMaxGrid));
++    put("m1dir", formatNumber(grdb.m1direction));
++    put("csrnScale", formatNumber(grdb.csrnScale));
++    put("microns", formatNumber(grdb.microns));
++    put("stepX", formatNumber(grdb.mainGcellStepX));
++    put("stepY", formatNumber(grdb.mainGcellStepY));
++    put("m2pitch", formatNumber(grdb.m2pitch));
++    put("unitViaCost", formatNumber(unitViaCost));
++    put("unitShortVioCost", formatList(unitShortVioCost));
++    put("layerWidth", formatList(grdb.layerWidth));
++    put("layerPitch", formatList(grdb.layerPitch));
++    put("version", "1");
++
++    const int N = grdb.nMaxGrid;
++    std::vector<int> noroute, box, pinOff{0}, apOff{0}, apCell;
++    for (GrNet& net : grdb.grNets) {
++        noroute.push_back(net.noroute ? 1 : 0);
++        // Box of the exported access points. The net's own bounding box can be larger:
++        // it also covers the candidates that setupGrNets did not select.
++        int lx = N, ly = N, ux = -1, uy = -1;
++        for (const std::vector<int>& pin : net.getPins()) {
++            for (int cell : pin) {
++                const int layer = cell / (N * N);
++                int x = cell / N % N, y = cell % N;
++                if (!(layer & 1) ^ grdb.m1direction) std::swap(x, y);  // inverse of encodeId
++                lx = std::min(lx, x), ux = std::max(ux, x);
++                ly = std::min(ly, y), uy = std::max(uy, y);
++                apCell.push_back(cell);
++            }
++            apOff.push_back(static_cast<int>(apCell.size()));
++        }
++        box.insert(box.end(), {lx, ly, ux, uy});
++        pinOff.push_back(static_cast<int>(apOff.size()) - 1);
++    }
++
++    std::vector<sgr::Section> sections{metaSection(meta)};
++    sections.push_back(section("capacity", grdb.capacity));
++    sections.push_back(section("wire_dist", grdb.wireDist));
++    sections.push_back(section("fixed_length", grdb.fixedLength));
++    sections.push_back(section("fixed_usage", grdb.fixedUsage));
++    sections.push_back(section("wires", state.wires));
++    sections.push_back(section("vias", state.vias));
++    sections.push_back(section("net_noroute", noroute));
++    sections.push_back(section("net_box", box));
++    sections.push_back(section("ovfl_net", state.ovflNet));
++    sections.push_back(section("net_pin_off", pinOff));
++    sections.push_back(section("pin_ap_off", apOff));
++    sections.push_back(section("ap_cell", apCell));
++    appendRoutes(sections, grdb.grNets);
++    sgr::writeContainer(path, "SGRSNAP1", sections);
++}
++
++void sgrWriteSolution(const std::string& path, GRDatabase& grdb) {
++    std::vector<sgr::Section> sections{
++        metaSection("design=" + grSetting.sgrDesign + "\nrouter=gamer\nvariant=\nversion=1\n")};
++    appendRoutes(sections, grdb.grNets);
++    sgr::writeContainer(path, "SGRSOL01", sections);
++}
++
++void sgrWriteSummary(const std::string& path, uint64_t prStateHash) {
++    char hash[17];
++    std::snprintf(hash, sizeof hash, "%016lx", prStateHash);
++    std::ofstream f(path);
++    f << "{\"pr_state_hash\": \"" << hash << "\"}\n";
++    f.close();
++    if (!f) throw std::runtime_error(path + ": write failed");
++}
++
++}  // namespace gr
+diff --git a/cpp_to_py/gpugr/gr/SgrIO.h b/cpp_to_py/gpugr/gr/SgrIO.h
+new file mode 100644
+index 0000000..fcbdad5
+--- /dev/null
++++ b/cpp_to_py/gpugr/gr/SgrIO.h
+@@ -0,0 +1,36 @@
++#pragma once
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace gr {
++
++class GRDatabase;
++
++// Export for scalable-gr. The formats are those of scalable-gr/src/core/snapshot.cpp
++// (section order, meta keys, number formats); keep both in step.
++// All writers throw std::runtime_error when the file cannot be written.
++
++// State after pattern routing, with the routes that grdb.grNets currently holds.
++struct SgrState {
++    std::vector<int> wires, vias;  // demand, L*N*N each
++    std::vector<int> ovflNet;      // 0/1 per net
++
++    // FNV-1a 64 over the little-endian bytes of wires, then vias.
++    uint64_t hash() const;
++};
++
++void sgrWriteSnapshot(const std::string& path,
++                      GRDatabase& grdb,
++                      const SgrState& state,
++                      const std::string& init,
++                      float unitViaCost,
++                      const std::vector<float>& unitShortVioCost);
++
++// The routes that grdb.grNets currently holds.
++void sgrWriteSolution(const std::string& path, GRDatabase& grdb);
++
++// What the router reports to the worker, as JSON.
++void sgrWriteSummary(const std::string& path, uint64_t prStateHash);
++
++}  // namespace gr
