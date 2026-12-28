@@ -12,7 +12,24 @@ Reported by the router:
                          any iteration; with a limit >= 130 the result is then not trustworthy
   max_route_len_per_pin  smallest --route-len-per-pin that reports no overflow
 They are null with --no-sgr-params, which sets no sgr_* parameter at all, as stock Xplace.
-t_run_ggr includes hashing the state and writing the requested files.
+t_run_ggr includes hashing the state and writing the requested files; use iter_sec for timing.
+
+Always reported, from host-side counters and the synchronisation points GGR has anyway:
+  launches               kernel launches of run_ggr by kind; launches_total leaves out aux and
+                         trace_count, which stock GGR does not have
+  iter_sec               wall time per iteration, pattern routing first
+  ripup_sec, batch_gen_sec, mr_sec
+                         stages of each maze iteration: entry k belongs to iter_sec[k + 1];
+                         mr_sec includes the cost kernels
+  cost_sec               the cost kernels in mr_sec; null unless --trace-dir is given
+  mr_nets, mr_batches    totals over the maze iterations; max_batch is the largest batch
+  iter_mr_nets, iter_mr_batches
+                         the same per maze iteration
+  peak_gpu_bytes         most device memory in use at the end of an iteration, minus
+                         gpu_bytes_baseline, the use just before the router allocates
+
+--trace-dir writes steps.csv, batches.csv and nets.csv (see trace_check.py). It synchronises
+around every maze kernel, so the times of such a run are not the router's real times.
 """
 import argparse
 import json
@@ -30,6 +47,7 @@ FROZEN = pathlib.Path(__file__).resolve().with_name("frozen.json")
 RESULT_MARK = "@@RESULT@@ "
 WARNING_MARK = "SGR WARNING: "
 INIT_MODES = ("z", "blind", "nearl", "nearl_blind")
+NOT_STOCK_LAUNCHES = ("aux", "trace_count")
 ROUTER_KEYS = ("pr_state_hash", "pr_routed_nets", "pr_ovfl_nets", "route_buf_overflow",
                "max_route_len_per_pin")
 
@@ -86,6 +104,24 @@ def check_imports():
         raise RuntimeError(f"gpugr was not loaded from {XPLACE_HOME}")
 
 
+def measurements(stats):
+    """The result keys made from RouteForce.sgr_stats()."""
+    launches = stats["launches"]
+    return {
+        "launches": launches,
+        "launches_total": sum(n for kind, n in launches.items() if kind not in NOT_STOCK_LAUNCHES),
+        **{key: stats[key] for key in ("iter_sec", "ripup_sec", "batch_gen_sec", "mr_sec")},
+        "cost_sec": stats["cost_sec"] or None,
+        "mr_nets": sum(stats["mr_nets"]),
+        "mr_batches": sum(stats["mr_batches"]),
+        "max_batch": max(stats["max_batch"], default=0),
+        "iter_mr_nets": stats["mr_nets"],
+        "iter_mr_batches": stats["mr_batches"],
+        "gpu_bytes_baseline": stats["gpu_bytes_baseline"],
+        "peak_gpu_bytes": stats["gpu_bytes_peak"] - stats["gpu_bytes_baseline"],
+    }
+
+
 def run(args, router_summary):
     """Route args.design; `router_summary` is where the router reports."""
     sys.path.insert(0, str(XPLACE_HOME))
@@ -134,6 +170,12 @@ def run(args, router_summary):
             gr_params["sgr_snapshot_out"] = str(args.snapshot_out)
         if args.solution_out:
             gr_params["sgr_solution_out"] = str(args.solution_out)
+        if args.trace_dir:
+            args.trace_dir.mkdir(parents=True, exist_ok=True)
+            gr_params.update(sgr_trace_dir=str(args.trace_dir),
+                             sgr_run_id=args.run_id or f"{design}.{args.init}.gamer")
+        if args.dump_cost:
+            gr_params["sgr_dump_cost"] = str(args.dump_cost)
     gpugr.load_gr_params(gr_params)
 
     t0 = time.time()
@@ -166,6 +208,7 @@ def run(args, router_summary):
         "t_grdb": t_grdb,
         "t_run_ggr": t_run_ggr,
         **{key: router.get(key) for key in ROUTER_KEYS},
+        **measurements(routeforce.sgr_stats()),
     }
 
 
@@ -186,13 +229,21 @@ def main(argv=None):
     parser.add_argument("--guide-out", type=path, help="GGR's route guide file")
     parser.add_argument("--route-len-per-pin", type=int, default=130,
                         help="route length limit in ints per pin; the buffer is never below 130")
+    parser.add_argument("--trace-dir", type=path,
+                        help="trace mode: directory for steps.csv, batches.csv and nets.csv")
+    parser.add_argument("--run-id", help="run_id column of the trace; default <design>.<init>.gamer")
+    parser.add_argument("--dump-cost", type=path,
+                        help="fine-grid costs of the first maze batch; adds a download to mr_sec")
     parser.add_argument("--no-sgr-params", action="store_true",
                         help="set no sgr_* parameter, to compare with stock Xplace")
     args = parser.parse_args(argv)
     if args.no_sgr_params and (args.init != "z" or args.route_len_per_pin != 130
-                               or args.snapshot_out or args.solution_out):
-        parser.error("--no-sgr-params excludes --init, --route-len-per-pin, "
-                     "--snapshot-out and --solution-out")
+                               or args.snapshot_out or args.solution_out
+                               or args.trace_dir or args.run_id or args.dump_cost):
+        parser.error("--no-sgr-params excludes --init, --route-len-per-pin, --snapshot-out, "
+                     "--solution-out, --trace-dir, --run-id and --dump-cost")
+    if args.run_id and set(args.run_id) & set(',"\r\n'):
+        parser.error("--run-id must not contain commas, quotes or line breaks")
     try:
         args.init = resolve_init(args.init)
     except ValueError as error:

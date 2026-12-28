@@ -1,8 +1,8 @@
 diff --git a/cpp_to_py/gpugr/PyBindCppMain.cpp b/cpp_to_py/gpugr/PyBindCppMain.cpp
-index 23f1be6..39e2184 100644
+index 23f1be6..a2d5989 100644
 --- a/cpp_to_py/gpugr/PyBindCppMain.cpp
 +++ b/cpp_to_py/gpugr/PyBindCppMain.cpp
-@@ -38,6 +38,34 @@ bool loadGRParams(const pybind11::dict& kwargs) {
+@@ -38,9 +38,66 @@ bool loadGRParams(const pybind11::dict& kwargs) {
          gr::grSetting.routeGuideFile = kwargs["route_guide"].cast<std::string>();
      }
  
@@ -34,14 +34,54 @@ index 23f1be6..39e2184 100644
 +        gr::grSetting.sgrRouteLenPerPin = kwargs["sgr_route_len_per_pin"].cast<int>();
 +    }
 +
++    if (kwargs.contains("sgr_run_id")) {
++        gr::grSetting.sgrRunId = kwargs["sgr_run_id"].cast<std::string>();
++    }
++
++    if (kwargs.contains("sgr_trace_dir")) {
++        gr::grSetting.sgrTraceDir = kwargs["sgr_trace_dir"].cast<std::string>();
++    }
++
++    if (kwargs.contains("sgr_dump_cost")) {
++        gr::grSetting.sgrDumpCost = kwargs["sgr_dump_cost"].cast<std::string>();
++    }
++
      return true;
  }
  
++pybind11::dict sgrStatsDict(const gr::SgrStats& stats) {
++    pybind11::dict launches, out;
++    for (int kind = 0; kind < gr::SGR_NUM_LAUNCH; kind++) launches[gr::SGR_LAUNCH_NAMES[kind]] = stats.launches[kind];
++    out["launches"] = launches;
++    out["iter_sec"] = stats.iterSec;
++    out["ripup_sec"] = stats.ripupSec;
++    out["batch_gen_sec"] = stats.batchGenSec;
++    out["mr_sec"] = stats.mrSec;
++    out["cost_sec"] = stats.costSec;
++    out["mr_nets"] = stats.mrNets;
++    out["mr_batches"] = stats.mrBatches;
++    out["max_batch"] = stats.maxBatch;
++    out["gpu_bytes_baseline"] = stats.gpuBytesBaseline;
++    out["gpu_bytes_peak"] = stats.gpuBytesPeak;
++    return out;
++}
++
+ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     pybind11::class_<gr::GRDatabase, std::shared_ptr<gr::GRDatabase>>(m, "GRDatabase")
+         .def(pybind11::init<std::shared_ptr<db::Database>, std::shared_ptr<gp::GPDatabase>>())
+@@ -52,6 +109,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+     pybind11::class_<gr::RouteForce, std::shared_ptr<gr::RouteForce>>(m, "RouteForce")
+         .def(pybind11::init<std::shared_ptr<gr::GRDatabase>>())
+         .def("run_ggr", &gr::RouteForce::run_ggr)
++        .def("sgr_stats", [](gr::RouteForce& self) { return sgrStatsDict(self.sgrStats()); })
+         .def("num_ovfl_nets", &gr::RouteForce::getNumOvflNets)
+         .def("gcell_steps", &gr::RouteForce::getGcellStep)
+         .def("microns", &gr::RouteForce::getMicrons)
 diff --git a/cpp_to_py/gpugr/db/GRSetting.cpp b/cpp_to_py/gpugr/db/GRSetting.cpp
-index d6c90c6..4fa40c8 100644
+index d6c90c6..db287a7 100644
 --- a/cpp_to_py/gpugr/db/GRSetting.cpp
 +++ b/cpp_to_py/gpugr/db/GRSetting.cpp
-@@ -12,6 +12,14 @@ void GRSetting::reset() {
+@@ -12,6 +12,17 @@ void GRSetting::reset() {
      rrrIters = 0;
  
      routeGuideFile = ""; 
@@ -53,14 +93,17 @@ index d6c90c6..4fa40c8 100644
 +    sgrHashState = false;
 +    sgrInitMode = "z";
 +    sgrRouteLenPerPin = 130;
++    sgrRunId = "";
++    sgrTraceDir = "";
++    sgrDumpCost = "";
  }
  
  GRSetting grSetting;
 diff --git a/cpp_to_py/gpugr/db/GRSetting.h b/cpp_to_py/gpugr/db/GRSetting.h
-index b1a5c3a..f69fa48 100644
+index b1a5c3a..fb00708 100644
 --- a/cpp_to_py/gpugr/db/GRSetting.h
 +++ b/cpp_to_py/gpugr/db/GRSetting.h
-@@ -18,6 +18,15 @@ public:
+@@ -18,6 +18,18 @@ public:
  
      std::string routeGuideFile = "";
  
@@ -72,17 +115,21 @@ index b1a5c3a..f69fa48 100644
 +    bool sgrHashState = false;             // print the hash of the state after pattern routing
 +    std::string sgrInitMode = "z";         // pattern routing: z (stock), blind, nearl, nearl_blind
 +    int sgrRouteLenPerPin = 130;           // ints per pin a net's route may use, see GPURouter
++    std::string sgrRunId = "";             // run_id column of the trace files
++    std::string sgrTraceDir = "";          // trace mode: existing directory for steps/batches/nets.csv
++    std::string sgrDumpCost = "";          // file for the fine-grid costs of the first maze batch
 +
      void reset();
  };
  
 diff --git a/cpp_to_py/gpugr/gr/GPURouter.cu b/cpp_to_py/gpugr/gr/GPURouter.cu
-index 1f3d87f..3e799f9 100644
+index 1f3d87f..e8ae560 100644
 --- a/cpp_to_py/gpugr/gr/GPURouter.cu
 +++ b/cpp_to_py/gpugr/gr/GPURouter.cu
-@@ -1,10 +1,12 @@
+@@ -1,10 +1,13 @@
  #include "GPURouter.h"
  #include "InCellUsage.cuh"
++#include "SgrIO.h"
  #include <cstdio>
 +#include <limits>
 +#include <stdexcept>
@@ -94,7 +141,34 @@ index 1f3d87f..3e799f9 100644
  
  constexpr int INF = 10000000;
  constexpr int MAX_COST = 10000000;
-@@ -584,6 +586,7 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+@@ -15,6 +18,7 @@ constexpr int MAX_COST = 10000000;
+ __managed__ int STAMP = 0, wireLen, viaLen;
+ 
+ void GPURouter::initialize(int device_id, int layer, int x, int y, int N_, int cgxsize_, int cgysize_, int direction, int csrn_scale) {
++    gpuMR.stats = &stats;
+     gpuMR.startGPU(device_id, layer, cgxsize_, cgysize_);
+     DEVICE_ID = device_id;
+     DIRECTION = direction;
+@@ -558,12 +562,18 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+     logger.info("GPU Routing start... DIRECTION: %d", DIRECTION);
+ 
+     double prtime = 0, prpreparetime = 0, batchgentime = 0, timer2 = 0;
++    // Stage timer: read only where the stock code has just synchronised or runs on the host.
++    utils::timer stage;
++    stage.start();
++    double ripupEnd = 0;
+ 
+     std::vector<int> netsToRoute;
+     if(iter > 0) {
+         logger.info("Maze Routing...");
++        stats.count(SGR_RIPUP);
+         ripupOverflowNets<<<BLOCK_NUMBER(NET_NUM), BLOCK_SIZE>>> (isOverflowNet, routes, routesOffset, wires, vias, NET_NUM);
+         cudaDeviceSynchronize();
++        ripupEnd = stage.elapsed();
+         for(size_t netId = 0; netId < nets.size(); netId++) 
+             if(isOverflowNet[netId] && !nets[netId].noroute) {
+                 netsToRoute.emplace_back(netId);
+@@ -584,6 +594,7 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
          markUnrouteUsage<<<BLOCK_NUMBER(cnt), BLOCK_SIZE>>> (allpins, vias, cnt);
          cudaDeviceSynchronize();*/
      }
@@ -102,16 +176,90 @@ index 1f3d87f..3e799f9 100644
      std::vector<int> batchSizes;
      {
          double t = clock();
-@@ -813,7 +816,7 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+@@ -783,7 +794,12 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+     // int lowestpins = 0;
+     // int batch_cnt = 0;
+     double mrtime = 0, costtime = 0;
++    const double batchLoopStart = stage.elapsed();
++    double mrEnd = batchLoopStart, tracedCostSec = 0;
++    int batchId = 0;
+     for(auto batchSize : batchSizes) {
++        const double batchStart = trace != nullptr ? stage.elapsed() : 0;
++        stats.count(SGR_COST, 3);
+         calculateWireCost<<<BLOCK_NUMBER(LAYER * N * N), BLOCK_SIZE>>> (cost, wireDist, fixed, fixedLength, wires, vias, capacity, unitShortCostDiscounted, logisticSlope, N, LAYER);
+         calculateViaCost<<<BLOCK_NUMBER((LAYER - 1) * N * N), BLOCK_SIZE>>> (wires, fixed, capacity, viaCost, unitViaMultiplier, unitViaCost, logisticSlope, N, LAYER);   
+         calculateCostSum<<<N, N / 2, N * sizeof(int64_t)>>> (LAYER, N, cost, costSum);
+@@ -813,14 +829,28 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
              prpreparetime += clock() - t;
              t = clock();
              //cudaMemcpy(cuda_points, points, offset * sizeof(int), cudaMemcpyHostToDevice);
 -            patternRoute(points, batchSize, costSum, viaCost, dist, prev, wires, vias, routes, gbpoints, gbpinRoutes, X, Y, N, LAYER, DIRECTION);
-+            patternRoute(points, batchSize, costSum, viaCost, dist, prev, wires, vias, routes, gbpoints, gbpinRoutes, X, Y, N, LAYER, DIRECTION, patternNearL);
++            patternRoute(points, batchSize, costSum, viaCost, dist, prev, wires, vias, routes, gbpoints, gbpinRoutes, X, Y, N, LAYER, DIRECTION, patternNearL, stats);
              
              prtime += clock() - t;
          } else {
-@@ -885,10 +888,15 @@ void GPURouter::setFromNets(std::vector<GrNet> &nets, int numPlPin_) {
++            stats.count(SGR_COST, 3);
+             calculateCellResource<<<BLOCK_NUMBER(LAYER * N * N), BLOCK_SIZE>>> (cell_resource, wires, fixed, vias, capacity, N, LAYER, LAYER * N * N);
+             calculateCoarseCost<<<LAYER * cgxsize, cgysize>>> (cell_resource, gpuMR.cost, wires, fixed, vias, capacity, N, cgxsize, cgysize, X, Y, LAYER, DIRECTION, COARSENING_SCALE);    
+             calculateCoarseVia<<<(LAYER - 1) * cgxsize, cgysize>>> (cell_resource, gpuMR.via, wires, fixed, vias, capacity, N, LAYER, cgxsize, cgysize, X, Y, DIRECTION, COARSENING_SCALE);
+             gpuMR.run(DIRECTION, iter);
++            if(trace != nullptr) {
++                // The GPU was idle at batchStart, and gpuMR.run (the coarse prefix sums) ends with a
++                // stock sync, so this is the time of all cost kernels of the batch.
++                tracedCostSec += stage.elapsed() - batchStart;
++                std::vector<SgrTraceNet> traceNets;
++                for(int i = 0; i < batchSize; i++) {
++                    const int netId = netsToRoute[startpos + i];
++                    GrNet &net = nets[netId];
++                    traceNets.push_back({netId, {net.lowerx, net.lowery, net.upperx, net.uppery}, static_cast<int>(net.getPins().size())});
++                }
++                trace->beginBatch(iter, batchId, std::move(traceNets));
++            }
++            if(iter == 1 && batchId == 0 && !dumpCostPath.empty()) dumpCost();
+             int pin10 = 0;
+             for(int i = 0; i < batchSize; i++) {
+                 int netId = netsToRoute[startpos + i], cur = 0, *pins = allpins + i * MAX_PIN_SIZE_PER_NET;
+@@ -843,13 +873,18 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+                 }
+             }
+             //printf("%d / %d = %.2lf\n", pin10, batchSize, pin10 * 1.0 / batchSize);
++            stats.count(SGR_INIT, 2);
+             initMap<<<BLOCK_NUMBER(batchSize * LAYER * N * N), BLOCK_SIZE>>> (dist, prev, N * N * LAYER, batchSize * N * N * LAYER);
+             setStartCells<<<batchSize, 1>>> (dist, allpins, MAX_PIN_SIZE_PER_NET, N * N * LAYER);
+             double t = clock();
+             gpuMR.getResults(costtime, costSum, allpins, dist, prev, cost, viaCost, wires, vias, routes, N, COARSENING_SCALE, DIRECTION, batchSize, netsToRoute[startpos]);
+             cudaDeviceSynchronize();
+             mrtime += (clock() - t) * 1.0 / CLOCKS_PER_SEC;
++            mrEnd = stage.elapsed();
++            // wall time in trace mode: includes the added syncs, the counting kernels and the CSV output
++            if(trace != nullptr) trace->endBatch((mrEnd - batchStart) * 1e6, usedGpuBytes(DEVICE_ID) - stats.gpuBytesBaseline);
+         }
++        batchId++;
+         //std::cerr << "pins: " << sumofpins << ' ' << 1.0 * sumofpins / netsToRoute.size() << std::endl;
+         startpos += batchSize;
+     }
+@@ -859,12 +894,20 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+     } else {
+         logger.info("INFO: MR Func time %.4f", mrtime);
+         logger.info("INFO: MR Cost calc time %.4f", costtime / CLOCKS_PER_SEC);
++        stats.ripupSec.push_back(ripupEnd);
++        stats.batchGenSec.push_back(batchLoopStart - ripupEnd);
++        stats.mrSec.push_back(mrEnd - batchLoopStart);
++        if(trace != nullptr) stats.costSec.push_back(tracedCostSec);
++        stats.mrNets.push_back(netsToRoute.size());
++        stats.mrBatches.push_back(batchSizes.size());
++        stats.maxBatch.push_back(batchSizes.empty() ? 0 : *std::max_element(batchSizes.begin(), batchSizes.end()));
+     }
+     //output<<<1, 1>>> (wires, vias, LAYER, X, Y, N, DIRECTION);
+     
+     //gpuMR.query();
+     //if(iter == db::setting.rrrIterLimit - 1) {
+     if(1) {
++        stats.count(SGR_MARK, 3);
+         markOverflowWires<<<BLOCK_NUMBER(LAYER * N * N), BLOCK_SIZE>>> (capacity, wires, vias, fixed, isOverflowWire, N, LAYER);
+         markOverflowVias<<<BLOCK_NUMBER((LAYER - 1) * N * N), BLOCK_SIZE>>> (capacity, wires, vias, fixed, isOverflowVia, N, LAYER);
+         markOverflowNets<<<BLOCK_NUMBER(NET_NUM), BLOCK_SIZE>>> (isOverflowVia, isOverflowWire, isOverflowNet, routes, routesOffset, NET_NUM);
+@@ -885,10 +928,15 @@ void GPURouter::setFromNets(std::vector<GrNet> &nets, int numPlPin_) {
      pinNumCPU = new int[NET_NUM];
      routesOffsetCPU = new int[NET_NUM + 1];
      routesOffsetCPU[0] = 0;
@@ -124,11 +272,11 @@ index 1f3d87f..3e799f9 100644
 +        routesOffsetCPU[i + 1] = end;
      }
 +    maxRouteLen.assign(NET_NUM, 0);
-+    routeBufOverflowNets = maxRouteLenPerPin = 0;
++    stats.routeBufOverflowNets = maxRouteLenPerPin = 0;
      cudaMallocManaged(&isOverflowNet, NET_NUM * sizeof(int));
      cudaMalloc(&routes, routesOffsetCPU[NET_NUM] * sizeof(int));
      cudaMemset(routes, 0, routesOffsetCPU[NET_NUM] * sizeof(int));
-@@ -938,7 +946,7 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
+@@ -938,7 +986,7 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
          std::vector<int> wires, vias;
          int *routesSub = routesCPU + routesOffsetCPU[netId];
          mx = std::max(mx, routesSub[0] / pinNumCPU[netId]);
@@ -137,7 +285,7 @@ index 1f3d87f..3e799f9 100644
              num_net_use_too_many_route++;
              // std::cerr << "ERROR: too many routesSub! Please set MAX_ROUTE_LEN_PER_PIN larger than " << routesSub[0] / pinNumCPU[netId] << std::endl;
          }
-@@ -957,9 +965,44 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
+@@ -957,9 +1005,72 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
      logger.info("max routes[0] = %d", mx);
      if (num_net_use_too_many_route) {
          std::cerr << "ERROR: there are " << num_net_use_too_many_route << " nets use too many route segments!";
@@ -156,19 +304,47 @@ index 1f3d87f..3e799f9 100644
 +    int *routeLen = nullptr;
 +    std::vector<int> routeLenCPU(NET_NUM);
 +    cudaMalloc(&routeLen, NET_NUM * sizeof(int));
++    stats.count(SGR_AUX);
 +    gatherRouteLen<<<BLOCK_NUMBER(NET_NUM), BLOCK_SIZE>>> (routeLen, routes, routesOffset, NET_NUM);
 +    cudaMemcpy(routeLenCPU.data(), routeLen, NET_NUM * sizeof(int), cudaMemcpyDeviceToHost);
 +    cudaFree(routeLen);
 +
-+    routeBufOverflowNets = maxRouteLenPerPin = 0;
++    stats.routeBufOverflowNets = maxRouteLenPerPin = 0;
 +    for(int netId = 0; netId < NET_NUM; netId++) {
 +        // routes[0] counts itself; it is 0 for a noroute net and -1 when pattern routing failed
 +        maxRouteLen[netId] = std::max(maxRouteLen[netId], routeLenCPU[netId]);
 +        const int pins = pinNumCPU[netId];
 +        if(pins == 0 || maxRouteLen[netId] == 0) continue;
 +        maxRouteLenPerPin = std::max(maxRouteLenPerPin, (maxRouteLen[netId] + pins - 1) / pins);
-+        if(maxRouteLen[netId] > static_cast<int64_t>(routeLenPerPin) * pins) routeBufOverflowNets++;
++        if(maxRouteLen[netId] > static_cast<int64_t>(routeLenPerPin) * pins) stats.routeBufOverflowNets++;
 +    }
++}
++
++int64_t GPURouter::usedGpuBytes(int deviceId) {
++    int previous = 0;
++    size_t freeBytes = 0, totalBytes = 0;
++    cudaGetDevice(&previous);
++    cudaSetDevice(deviceId);
++    cudaMemGetInfo(&freeBytes, &totalBytes);
++    cudaSetDevice(previous);
++    return static_cast<int64_t>(totalBytes - freeBytes);
++}
++
++void GPURouter::setTrace(SgrTrace *value) {
++    trace = value;
++    gpuMR.setTrace(value);
++}
++
++void GPURouter::dumpCost() {
++    const int layerSize = N * N, gridGraphSize = LAYER * layerSize;
++    std::vector<int> costCPU(gridGraphSize), viaCostCPU(gridGraphSize);
++    cudaMemcpy(costCPU.data(), cost, gridGraphSize * sizeof(int), cudaMemcpyDeviceToHost);
++    cudaMemcpy(viaCostCPU.data(), viaCost, gridGraphSize * sizeof(int), cudaMemcpyDeviceToHost);
++    // The kernels never write the last cell of a row (no edge) and the via costs of the top layer:
++    // on the GPU these hold uninitialised memory. Write 0, so that the file is reproducible.
++    for(int idx = N - 1; idx < gridGraphSize; idx += N) costCPU[idx] = 0;
++    std::fill(viaCostCPU.end() - layerSize, viaCostCPU.end(), 0);
++    sgrWriteCost(dumpCostPath, 1, LAYER, N, costCPU, viaCostCPU);
 +}
 +
 +void GPURouter::downloadState(std::vector<int> &wiresOut, std::vector<int> &viasOut, std::vector<int> &ovflNet) {
@@ -185,7 +361,7 @@ index 1f3d87f..3e799f9 100644
  }  // namespace gr
 \ No newline at end of file
 diff --git a/cpp_to_py/gpugr/gr/GPURouter.h b/cpp_to_py/gpugr/gr/GPURouter.h
-index ecc73f6..81148a3 100644
+index ecc73f6..8dd70f9 100644
 --- a/cpp_to_py/gpugr/gr/GPURouter.h
 +++ b/cpp_to_py/gpugr/gr/GPURouter.h
 @@ -27,6 +27,8 @@ public:
@@ -197,7 +373,7 @@ index ecc73f6..81148a3 100644
      void route(std::vector<GrNet> &nets, int iterleft);
      void setUnitViaMultiplier(float w);
      void setUnitVioCost(std::vector<float>& cost, float discount);
-@@ -34,6 +36,24 @@ public:
+@@ -34,6 +36,33 @@ public:
      void setUnitViaCost(float value);
      void query();
  
@@ -211,7 +387,7 @@ index ecc73f6..81148a3 100644
 +    // replace a route that was too long but has already overwritten its neighbour.
 +    void recordRouteLen();
 +    // Nets that exceeded routeLenPerPin * pins in any recorded iteration.
-+    int getRouteBufOverflowNets() { return routeBufOverflowNets; }
++    int getRouteBufOverflowNets() { return stats.routeBufOverflowNets; }
 +    // Smallest routeLenPerPin that would have reported no overflow: max over nets and iterations of
 +    // ceil(length / pins). setToNets prints "max routes[0] = mx", the same maximum with floor
 +    // instead of ceil and only for the current routes, so mx itself can still be 1 too small.
@@ -219,23 +395,216 @@ index ecc73f6..81148a3 100644
 +    // Nets handled by the last route().
 +    int getNumRoutedNets() { return numRoutedNets; }
 +
++    // Launch counters, stage times and memory of the run, see SgrStats.
++    SgrStats stats;
++    // Used bytes on device `deviceId` right now, by all processes. No synchronisation.
++    static int64_t usedGpuBytes(int deviceId);
++    // Trace mode for the maze iterations; nullptr turns it off. Call after initialize.
++    void setTrace(SgrTrace *value);
++    // Write the fine-grid costs of the first batch of iteration 1 to `path`.
++    void setDumpCost(const std::string &path) { dumpCostPath = path; }
++
  public:
      std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> getDemandMap();
      torch::Tensor getCapacityMap();
-@@ -109,6 +129,11 @@ private:
+@@ -109,6 +138,15 @@ private:
  
      int numOvflNets = 0;
  
 +    bool patternNearL = false;
 +    int routeLenPerPin = 130;
-+    int numRoutedNets = 0, routeBufOverflowNets = 0, maxRouteLenPerPin = 0;
++    int numRoutedNets = 0, maxRouteLenPerPin = 0;
 +    std::vector<int> maxRouteLen;  // per net, over the recorded iterations
++
++    SgrTrace *trace = nullptr;
++    std::string dumpCostPath;
++    void dumpCost();
 +
      const int MAX_BATCH_SIZE = 100, MAX_PIN_SIZE_PER_NET = 500000;
  
      std::vector<std::vector<short>> vis, visLL, visRR;
+diff --git a/cpp_to_py/gpugr/gr/MazeRoute.cu b/cpp_to_py/gpugr/gr/MazeRoute.cu
+index 930576e..17f5b15 100644
+--- a/cpp_to_py/gpugr/gr/MazeRoute.cu
++++ b/cpp_to_py/gpugr/gr/MazeRoute.cu
+@@ -1,6 +1,8 @@
+ #include <gpugr/taskflow/cudaflow.hpp>
+ 
+ #include "MazeRoute.h"
++#include "SgrIO.h"
++#include <chrono>
+ 
+ namespace gr {
+ 
+@@ -872,6 +874,7 @@ void GPUMazeRouter::query() { printf("avg min max: %d %d %d\n", sumLen / sumCnt,
+ void GPUMazeRouter::run(int DIRECTION, int iterleft) {
+     auto startTime = clock();
+     MAX_TURN_NUM = 5;
++    stats->count(SGR_COST, 2 * (LAYER - 1));
+     for (int i = 1; i < LAYER; i++)
+         if ((i & 1) ^ DIRECTION) {
+             SumL<<<X, Y, Y * sizeof(int)>>>(cost + i * X * Y, costL + i * X * Y, X, Y);
+@@ -891,6 +894,57 @@ void GPUMazeRouter::run(int DIRECTION, int iterleft) {
+     }
+ }
+ 
++// D of one step: cells of one net's map that got strictly smaller, inside (count[0]) and outside
++// (count[1]) the net's box in coarse cells. Then the shadow follows the map.
++__global__ void sgrCountDecrease(const int *map, int *shadow, int *count, int X, int Y, int lx, int ly, int ux, int uy) {
++    int idx = blockIdx.x * Y + threadIdx.x, x = blockIdx.x % X, y = threadIdx.x;
++    if (map[idx] < shadow[idx]) atomicAdd(count + (lx <= x && x <= ux && ly <= y && y <= uy ? 0 : 1), 1);
++    shadow[idx] = map[idx];
++}
++
++void GPUMazeRouter::setTrace(SgrTrace *value) {
++    trace = value;
++    if (trace != nullptr && traceShadow == nullptr) {
++        cudaMalloc(&traceShadow, LAYER * X * Y * sizeof(int));
++        cudaMalloc(&traceCount, 2 * sizeof(int));
++    }
++}
++
++// Record one step of an attachment. The time spent here is not part of any step.
++//
++// Axis and layers of the sweep kernels (map index = layer * X * Y + x * Y + y, all in coarse cells):
++//   MinAll   relaxes x[idx + delta * i] from layers i - 1 and i + 1 with delta = X * Y at a fixed
++//            (x, y): axis via, all LAYER layers.
++//   sweepLR  works on index = blockIdx.x * Y + cur for all cur < Y, i.e. fixed x, along y: axis V.
++//   sweepUD  works on index = cur * Y + blockIdx.x for all cur < X, i.e. fixed y, along x: axis H.
++//   Both cover the layers start + 2 * blockIdx.y for blockIdx.y < LAYER / 2. start is
++//   1 + (DIRECTION == 1) for sweepLR and 1 + (DIRECTION == 0) for sweepUD, so sweepLR gets the
++//   vertical layers ((l & 1) ^ DIRECTION == 1) and sweepUD the horizontal ones, both without layer 0.
++void GPUMazeRouter::traceStep(SgrLaunch kind, int net, int attach, int round, double stepUs, const int *map, int DIRECTION) {
++    if (kind == SGR_PATH || kind == SGR_ROUTEFG) {
++        trace->addStep(kind == SGR_PATH ? "path" : "routeFG", net, attach, round, stepUs);
++        return;
++    }
++    const SgrBox box = trace->coarseBox(net);
++    cudaMemset(traceCount, 0, 2 * sizeof(int));
++    stats->count(SGR_TRACE_COUNT);
++    sgrCountDecrease<<<LAYER * X, Y>>> (map, traceShadow, traceCount, X, Y, box.lx, box.ly, box.ux, box.uy);
++    int decreased[2];
++    cudaMemcpy(decreased, traceCount, sizeof(decreased), cudaMemcpyDeviceToHost);
++    if (kind == SGR_SETINF) {  // only brings the shadow up to date
++        trace->addStep("reset", net, attach, round, stepUs);
++        return;
++    }
++    int layers = LAYER;
++    if (kind != SGR_MINALL) {
++        layers = 0;
++        for (int l = 1 + (kind == SGR_SWEEPLR ? DIRECTION == 1 : DIRECTION == 0), i = 0; i < LAYER / 2; i++, l += 2)
++            layers += l < LAYER;
++    }
++    const char *axis = kind == SGR_MINALL ? "via" : kind == SGR_SWEEPLR ? "V" : "H";
++    trace->addSweep(axis, net, attach, round, stepUs, layers, decreased[0], decreased[1]);
++}
++
+ void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, int *dist, int *fgprev, int *wireCost, int *viaCost, int *wires, int *vias, int *routes, int N, int SCALE, int DIRECTION, int batchSize, int netId) {  
+     DDEBUG = netId;
+     /*printf("Pin Number: %d\n", pins[1]);
+@@ -988,26 +1042,56 @@ void GPUMazeRouter::getResults(double &time_cnt, int64_t *costSum, int *pins, in
+         }
+     } else {
+         std::vector<cudaStream_t> streams(batchSize);
++        // Count and launch one kernel of an attachment. Without a trace nothing else happens.
++        const auto step = [&] (SgrLaunch kind, int net, int attach, int round, const auto &launch) {
++            stats->count(kind);
++            if (trace == nullptr) {
++                launch();
++                return;
++            }
++            cudaDeviceSynchronize();
++            const auto start = std::chrono::steady_clock::now();
++            launch();
++            cudaDeviceSynchronize();
++            const std::chrono::duration<double, std::micro> stepUs = std::chrono::steady_clock::now() - start;
++            traceStep(kind, net, attach, round, stepUs.count(), map, DIRECTION);
++        };
+         for(int net = 0; net < batchSize; net++) {
+             // -------------------------
++            stats->count(SGR_INIT, 2);
+             Init<<<LAYER * X, Y, 0, streams[net]>>> (map, prev);
+             setStart<<<1, 1, 0, streams[net]>>>(map, pins + 2, X, Y, DIRECTION, SCALE, N);
+             cudaMemsetAsync(routedPin, 0, pins[1] * sizeof(int), streams[net]);
+             double t = clock();
+             //dim3 blockLR(LAYER / 2, X);
+             // int len = pins[1] - 1, cur = LOG - 1;
++            int attach = 0;  // not computed from pins[1]: pins is managed memory that the GPU is using
+             for(int iteration = pins[1]; iteration >= 2; iteration--) {
+                 //flow[net].offload_to(streams[net]);
+                 //cudaStreamSynchronize(streams[net]);
++                step(SGR_SETINF, net, attach, 0, [&] {
+                 setInf<<<LAYER * X, Y, 0, streams[net]>>> (map, prev);
++                });
+ 
+                 for(int turn = MAX_TURN_NUM; turn >= 1; turn--) {
++                    const int round = MAX_TURN_NUM - turn + 1;
++                    step(SGR_MINALL, net, attach, round, [&] {
+                     MinAll<<<X, Y, 0, streams[net]>>> (map, via, prev, LAYER, X, Y);
++                    });
++                    step(SGR_SWEEPLR, net, attach, round, [&] {
+                     sweepLR<<<blockLR, Y, 4 * Y * sizeof(int), streams[net]>>> (costL, costR, map, prev, 1 + (DIRECTION == 1), X, Y);
++                    });
++                    step(SGR_SWEEPUD, net, attach, round, [&] {
+                     sweepUD<<<blockUD, X, 4 * X * sizeof(int), streams[net]>>> (costL, costR, map, prev, 1 + (DIRECTION == 0), X, Y);
++                    });
+                 }
++                step(SGR_PATH, net, attach, -1, [&] {
+                 Path<<<1, 1, 0, streams[net]>>> (map, pins + 1, routedPin, prev, mark, LAYER, X, Y, N, DIRECTION, SCALE);
++                });
++                step(SGR_ROUTEFG, net, attach, -1, [&] {
+                 routeFG<<<1, SCALE * SCALE, 4 * LAYER * SCALE * SCALE * sizeof(int), streams[net]>>> (costSum, pins + 1, mark, dist, fgprev, wireCost, viaCost, wires, vias, routes, LAYER, SCALE, X, Y, N, DIRECTION);
++                });
++                attach++;
+             }
+             time_cnt += clock() - t;
+             //cudaDeviceSynchronize();
+@@ -1056,6 +1140,8 @@ void GPUMazeRouter::endGPU() {
+     cudaFree(cudaMap);
+     cudaFree(cudaRoutedPin);
+     cudaFree(cudaPrev);
++    if (traceShadow != nullptr) cudaFree(traceShadow);
++    if (traceCount != nullptr) cudaFree(traceCount);
+ }
+ 
+ }  // namespace gr
+\ No newline at end of file
+diff --git a/cpp_to_py/gpugr/gr/MazeRoute.h b/cpp_to_py/gpugr/gr/MazeRoute.h
+index f2e301d..30a6732 100644
+--- a/cpp_to_py/gpugr/gr/MazeRoute.h
++++ b/cpp_to_py/gpugr/gr/MazeRoute.h
+@@ -4,9 +4,12 @@
+ #include <cstdio>
+ #include <iostream>
+ #include <vector>
++#include "SgrStats.h"
+ 
+ namespace gr {
+ 
++class SgrTrace;
++
+ extern const int MAX_LAYER_NUM, MAX_PIN_NUM;
+ 
+ class GPUMazeRouter {
+@@ -43,6 +46,16 @@ public:
+     const int MAX_PIN_SIZE_PER_NET = 500000, MAX_PIN_NUM = 10000;
+ 
+     int firstTime = 0; // varible to determine whether the first run of TF
++
++    // scalable-gr measurement. `stats` must be set before run(). Trace mode is on while `trace`
++    // is set: getResults then synchronises around every kernel of an attachment.
++    SgrStats *stats = nullptr;
++    void setTrace(SgrTrace *value);  // after startGPU
++
++private:
++    void traceStep(SgrLaunch kind, int net, int attach, int round, double stepUs, const int *map, int DIRECTION);
++    SgrTrace *trace = nullptr;
++    int *traceShadow = nullptr, *traceCount = nullptr;  // the net's map before the step; D inside and outside its box
+ };
+ extern int counter1, counter2, counter3, counter4;
+ extern double time1;
 diff --git a/cpp_to_py/gpugr/gr/PatternRoute.cu b/cpp_to_py/gpugr/gr/PatternRoute.cu
-index 88f4a32..047875c 100644
+index 88f4a32..83daf64 100644
 --- a/cpp_to_py/gpugr/gr/PatternRoute.cu
 +++ b/cpp_to_py/gpugr/gr/PatternRoute.cu
 @@ -601,7 +601,8 @@ __global__ void cudaPatternRouteParallel(int *map,
@@ -273,17 +642,20 @@ index 88f4a32..047875c 100644
                                      int cur = i * N * N + fromy * N + b;
                                      int cost = last < cur ? wireCostSum[last] - wireCostSum[cur]
                                                            : wireCostSum[cur] - wireCostSum[last];
-@@ -1182,7 +1186,8 @@ void patternRoute(int *points,
+@@ -1182,8 +1186,11 @@ void patternRoute(int *points,
                    int Y,
                    int N,
                    int LAYER,
 -                  int DIRECTION) {
 +                  int DIRECTION,
-+                  int nearL) {
++                  int nearL,
++                  SgrStats &stats) {
      // debug = 1;
++    stats.count(SGR_PR, 2);
      initMap<<<6 * LAYER * N * 2, N / 2>>>(map);
      // cudaDeviceSynchronize();
-@@ -1196,7 +1201,7 @@ void patternRoute(int *points,
+     // static int cnt = 11395;
+@@ -1196,7 +1203,7 @@ void patternRoute(int *points,
      // }
      cudaPatternRouteParallel<<<batchSize, 32>>>(
          map, points, wireCostSum, viaCost, prev, prev + 10 * LAYER * N * N, 
@@ -293,32 +665,42 @@ index 88f4a32..047875c 100644
      // cudaPatternRoute<<<batchSize, LAYER>>> (map, points, wireCostSum, viaCost, prev, wires, vias, routes, LAYER, N,
      // DIRECTION);
 diff --git a/cpp_to_py/gpugr/gr/PatternRoute.h b/cpp_to_py/gpugr/gr/PatternRoute.h
-index 42b7710..7aa6734 100644
+index 42b7710..9a3e8f0 100644
 --- a/cpp_to_py/gpugr/gr/PatternRoute.h
 +++ b/cpp_to_py/gpugr/gr/PatternRoute.h
-@@ -45,5 +45,6 @@ void patternRoute(int *points,
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "common/common.h"
+ #include "gpugr/db/GrNet.h"
++#include "SgrStats.h"
+ 
+ namespace gr {
+ 
+@@ -45,5 +46,7 @@ void patternRoute(int *points,
                    int Y,
                    int N,
                    int LAYER,
 -                  int DIRECTION);
 +                  int DIRECTION,
-+                  int nearL);
++                  int nearL,
++                  SgrStats &stats);
  }  // namespace gr
 \ No newline at end of file
 diff --git a/cpp_to_py/gpugr/gr/RouteForce.cpp b/cpp_to_py/gpugr/gr/RouteForce.cpp
-index a288ebf..7cd96f1 100644
+index a288ebf..2a5a4fa 100644
 --- a/cpp_to_py/gpugr/gr/RouteForce.cpp
 +++ b/cpp_to_py/gpugr/gr/RouteForce.cpp
-@@ -2,6 +2,8 @@
+@@ -2,6 +2,9 @@
  #include "common/db/Database.h"
  #include "io_parser/gp/GPDatabase.h"
  #include "gpugr/db/GRDatabase.h"
 +#include "SgrIO.h"
++#include <memory>
 +#include <stdexcept>
  
  namespace gr {
  
-@@ -22,6 +24,16 @@ void RouteForce::run_ggr() {
+@@ -22,6 +25,18 @@ void RouteForce::run_ggr() {
      double _unitShortVioCostRaw = 500;
      double rrrInitVioCostDiscount = 0.1;
  
@@ -331,11 +713,31 @@ index a288ebf..7cd96f1 100644
 +    router.setPatternNearL(initMode == "nearl" || initMode == "nearl_blind");
 +    router.setRouteLenPerPin(grSetting.sgrRouteLenPerPin);
 +    SgrSummary summary;
++    router.stats = SgrStats();
++    router.stats.gpuBytesBaseline = router.stats.gpuBytesPeak = GPURouter::usedGpuBytes(grSetting.deviceId);
 +
      router.initialize(grSetting.deviceId,
                        grdb.nLayers,
                        grdb.xSize,
-@@ -43,7 +55,7 @@ void RouteForce::run_ggr() {
+@@ -31,6 +46,17 @@ void RouteForce::run_ggr() {
+                       grdb.cgysize,
+                       grdb.m1direction,
+                       grdb.csrnScale);
++    std::unique_ptr<SgrTrace> trace;
++    if (grSetting.sgrTraceDir != "") {
++        trace = std::make_unique<SgrTrace>(grSetting.sgrTraceDir,
++                                           grSetting.sgrRunId,
++                                           grSetting.sgrDesign + "." + initMode + ".gamer",
++                                           grSetting.sgrDesign,
++                                           grdb.cgxsize * grdb.cgysize,
++                                           grdb.csrnScale);
++        router.setTrace(trace.get());
++    }
++    router.setDumpCost(grSetting.sgrDumpCost);
+     router.setMap(grdb.capacity, grdb.wireDist, grdb.fixedLength, grdb.fixedUsage);
+ 
+     std::vector<float> _unitShortVioCost(grdb.nLayers), _unitShortVioCostDiscounted(grdb.nLayers);
+@@ -43,7 +69,7 @@ void RouteForce::run_ggr() {
      double tot_time = 0;
      for (int iter = 0; iter < rrrIterLimit; iter++) {
          router.setLogisticSlope(1 << iter);
@@ -344,11 +746,16 @@ index a288ebf..7cd96f1 100644
          if (iter == 0) {
              router.setUnitViaMultiplier(1);
          } else {
-@@ -57,8 +69,29 @@ void RouteForce::run_ggr() {
+@@ -54,11 +80,38 @@ void RouteForce::run_ggr() {
+         utils::timer T;
+         T.start();
+         router.route(grdb.grNets, iter);
++        router.stats.iterSec.push_back(T.elapsed());
          tot_time += T.elapsed();
          logger.info("##### GPU Routing Iter: %d Time: %.4f #####", iter, T.elapsed());
          // break;
-+        router.recordRouteLen();
++        router.stats.gpuBytesPeak = std::max(router.stats.gpuBytesPeak, GPURouter::usedGpuBytes(grSetting.deviceId));
++        if (grSetting.sgrSummaryOut != "") router.recordRouteLen();  // only the summary reports it
 +        if (iter == 0) {
 +            summary.prRoutedNets = router.getNumRoutedNets();
 +            summary.prOvflNets = router.getNumOvflNets();
@@ -363,6 +770,10 @@ index a288ebf..7cd96f1 100644
 +                sgrWriteSnapshot(grSetting.sgrSnapshotOut, grdb, state, initMode, _unitViaCost, _unitShortVioCost);
 +            }
 +        }
++    }
++    if (trace) {
++        router.setTrace(nullptr);
++        trace->close();
      }
      router.setToNets(grdb.grNets);
 +    if (grSetting.sgrSolutionOut != "") sgrWriteSolution(grSetting.sgrSolutionOut, grdb);
@@ -374,12 +785,24 @@ index a288ebf..7cd96f1 100644
      logger.info("Total GPU Routing time: %.4f", tot_time);
  
      if (grSetting.routeGuideFile != "") {
+diff --git a/cpp_to_py/gpugr/gr/RouteForce.h b/cpp_to_py/gpugr/gr/RouteForce.h
+index 0bb6f9a..ae33313 100644
+--- a/cpp_to_py/gpugr/gr/RouteForce.h
++++ b/cpp_to_py/gpugr/gr/RouteForce.h
+@@ -12,6 +12,7 @@ class RouteForce {
+ public:
+     RouteForce(std::shared_ptr<gr::GRDatabase> grdb_);
+     void run_ggr();
++    const SgrStats& sgrStats() { return router.stats; }  // of the last run_ggr
+ 
+ public:
+     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> getDemandMap();
 diff --git a/cpp_to_py/gpugr/gr/SgrIO.cpp b/cpp_to_py/gpugr/gr/SgrIO.cpp
 new file mode 100644
-index 0000000..5e00457
+index 0000000..e9b6341
 --- /dev/null
 +++ b/cpp_to_py/gpugr/gr/SgrIO.cpp
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,266 @@
 +#include "SgrIO.h"
 +
 +#include <cstdio>
@@ -536,15 +959,125 @@ index 0000000..5e00457
 +    if (!f) throw std::runtime_error(path + ": write failed");
 +}
 +
++void sgrWriteCost(const std::string& path,
++                  int iter,
++                  int L,
++                  int N,
++                  const std::vector<int>& cost,
++                  const std::vector<int>& viaCost) {
++    const std::string meta = "design=" + grSetting.sgrDesign + "\niter=" + std::to_string(iter) +
++                             "\nL=" + std::to_string(L) + "\nN=" + std::to_string(N) + "\n";
++    sgr::writeContainer(path, "SGRCOST1", {metaSection(meta), section("cost", cost), section("via_cost", viaCost)});
++}
++
++SgrTrace::SgrTrace(const std::string& dir,
++                   const std::string& runId_,
++                   const std::string& traceId_,
++                   const std::string& design_,
++                   int coarseCells_,
++                   int scale_)
++    : runId(runId_), traceId(traceId_), design(design_), coarseCells(coarseCells_), scale(scale_) {
++    const auto open = [&](const char* name) {
++        const std::string path = dir + "/" + name;
++        std::FILE* f = std::fopen(path.c_str(), "w");
++        if (!f) throw std::runtime_error(path + ": cannot open for writing");
++        std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
++        return f;
++    };
++    steps = open("steps.csv");
++    batches = open("batches.csv");
++    netRows = open("nets.csv");
++    std::fputs("run_id,trace_id,design,rr,batch,attach,round,axis,direction,cost_version,tile_x,tile_y,tile_z,V,A,L,X,D,"
++               "unfinished_nets,ready_tasks,owner_runs,cross_core_runs,step_us,"
++               "net,A_bbox,D_in_bbox,D_out_bbox,ties,via_edges_checked,batch_unfinished\n",
++               steps);
++    std::fputs("run_id,trace_id,design,rr,batch,device,variant,seed,list_us,dispatch_us,sweep_us,wait_us,trace_commit_us,"
++               "wall_us,dram_read_B,dram_write_B,peak_alloc_B,peak_local_B,spill_B,noc_payload_B,attachments,nets,valid,"
++               "status\n",
++               batches);
++    std::fputs("run_id,design,rr,batch,net,lx,ly,ux,uy,elx,ely,eux,euy,terms,attachments,finish_attach,retries,stalled\n",
++               netRows);
++}
++
++SgrTrace::~SgrTrace() {
++    for (std::FILE* f : {steps, batches, netRows})
++        if (f) std::fclose(f);
++}
++
++void SgrTrace::close() {
++    bool ok = true;
++    for (std::FILE** f : {&steps, &batches, &netRows}) {
++        ok = !std::ferror(*f) && ok;
++        ok = std::fclose(*f) == 0 && ok;
++        *f = nullptr;
++    }
++    if (!ok) throw std::runtime_error("trace files: write failed");
++}
++
++void SgrTrace::beginBatch(int rr_, int batch_, std::vector<SgrTraceNet> nets_) {
++    rr = rr_;
++    batch = batch_;
++    nets = std::move(nets_);
++    costVersion++;
++    sweepUs = traceCommitUs = 0;
++}
++
++void SgrTrace::endBatch(double wallUs, int64_t allocBytes) {
++    long long attachments = 0;
++    for (const SgrTraceNet& net : nets) {
++        attachments += net.terms - 1;
++        std::fprintf(netRows, "%s,%s,%d,%d,%d,%d,%d,%d,%d,NA,NA,NA,NA,%d,%d,%d,NA,NA\n", runId.c_str(), design.c_str(),
++                     rr, batch, net.id, net.box.lx, net.box.ly, net.box.ux, net.box.uy, net.terms, net.terms - 1,
++                     net.terms - 2);
++    }
++    std::fprintf(batches, "%s,%s,%s,%d,%d,RTX4090,gamer,0,NA,NA,%.3f,NA,%.3f,%.3f,NA,NA,%lld,NA,NA,NA,%lld,%zu,1,ok\n",
++                 runId.c_str(), traceId.c_str(), design.c_str(), rr, batch, sweepUs, traceCommitUs, wallUs,
++                 static_cast<long long>(allocBytes), attachments, nets.size());
++    for (std::FILE* f : {steps, batches, netRows}) std::fflush(f);
++}
++
++SgrBox SgrTrace::coarseBox(int net) const {
++    const SgrBox& box = nets[net].box;
++    return {box.lx / scale, box.ly / scale, box.ux / scale, box.uy / scale};
++}
++
++void SgrTrace::writeStep(
++    const char* axis, int net, int attach, int round, double stepUs, const char* counts, const char* extra) {
++    const std::string roundText = round < 0 ? "NA" : std::to_string(round);
++    const int unfinished = static_cast<int>(nets.size()) - net;  // of the batch, before this step
++    std::fprintf(steps, "%s,%s,%s,%d,%d,%d,%s,%s,both,%d,NA,NA,NA,%s,1,%d,NA,NA,%.3f,%d,%s,%d\n", runId.c_str(),
++                 traceId.c_str(), design.c_str(), rr, batch, attach, roundText.c_str(), axis, costVersion, counts,
++                 unfinished, stepUs, nets[net].id, extra, unfinished);
++}
++
++void SgrTrace::addStep(const char* axis, int net, int attach, int round, double stepUs) {
++    if (round < 0) traceCommitUs += stepUs;  // path and routeFG, not reset
++    writeStep(axis, net, attach, round, stepUs, "NA,NA,NA,NA,NA", "NA,NA,NA,NA,NA");
++}
++
++void SgrTrace::addSweep(
++    const char* axis, int net, int attach, int round, double stepUs, int layers, int dIn, int dOut) {
++    sweepUs += stepUs;
++    const SgrBox box = coarseBox(net);
++    const long long V = layers * coarseCells;
++    const long long boxCells = static_cast<long long>(box.ux - box.lx + 1) * (box.uy - box.ly + 1) * layers;
++    const std::string viaEdges = std::strcmp(axis, "via") == 0 ? std::to_string((layers - 1) * coarseCells) : "NA";
++    char counts[128], extra[128];
++    std::snprintf(counts, sizeof counts, "%lld,%lld,%lld,%lld,%d", V, V, V, V, dIn + dOut);
++    std::snprintf(extra, sizeof extra, "%lld,%d,%d,NA,%s", boxCells, dIn, dOut, viaEdges.c_str());
++    writeStep(axis, net, attach, round, stepUs, counts, extra);
++}
++
 +}  // namespace gr
 diff --git a/cpp_to_py/gpugr/gr/SgrIO.h b/cpp_to_py/gpugr/gr/SgrIO.h
 new file mode 100644
-index 0000000..b7f5c4a
+index 0000000..7a8a7c9
 --- /dev/null
 +++ b/cpp_to_py/gpugr/gr/SgrIO.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,101 @@
 +#pragma once
 +#include <cstdint>
++#include <cstdio>
 +#include <string>
 +#include <vector>
 +
@@ -584,5 +1117,119 @@ index 0000000..b7f5c4a
 +    int maxRouteLenPerPin = 0;  // GPURouter::getMaxRouteLenPerPin after the last iteration
 +};
 +void sgrWriteSummary(const std::string& path, const SgrSummary& summary);
++
++// Fine-grid wire and via costs, L*N*N each, as container SGRCOST1.
++void sgrWriteCost(const std::string& path,
++                  int iter,
++                  int L,
++                  int N,
++                  const std::vector<int>& cost,
++                  const std::vector<int>& viaCost);
++
++struct SgrBox {
++    int lx, ly, ux, uy;  // inclusive
++};
++struct SgrTraceNet {
++    int id;
++    SgrBox box;  // GrNet's own box, which GGR batches by, in GCells
++    int terms;   // pins
++};
++
++// Trace mode of GAMER: steps.csv (one row per kernel of an attachment), batches.csv and nets.csv.
++// Columns and definitions: Active-Region-Routing-Validation-Metrics.md section 6, plus extension
++// columns at the end of steps.csv. Rows go through stdio buffers and are flushed after each batch,
++// so an interrupted run leaves its complete batches.
++class SgrTrace {
++public:
++    // coarseCells: coarse cells per layer; scale: GCells per coarse cell and direction.
++    SgrTrace(const std::string& dir,
++             const std::string& runId,
++             const std::string& traceId,
++             const std::string& design,
++             int coarseCells,
++             int scale);
++    ~SgrTrace();
++    SgrTrace(const SgrTrace&) = delete;
++    SgrTrace& operator=(const SgrTrace&) = delete;
++
++    void beginBatch(int rr, int batch, std::vector<SgrTraceNet> nets);
++    void endBatch(double wallUs, int64_t allocBytes);
++    void close();  // throws if any row could not be written
++
++    // `net` is the position in the batch. Nets are routed one after another, so at any step
++    // `net` nets of the batch are finished. round < 0 means NA.
++    SgrBox coarseBox(int net) const;
++    void addStep(const char* axis, int net, int attach, int round, double stepUs);
++    // GAMER has no active region: A = L = X = V = layers * coarseCells.
++    void addSweep(const char* axis, int net, int attach, int round, double stepUs, int layers, int dIn, int dOut);
++
++private:
++    void writeStep(const char* axis, int net, int attach, int round, double stepUs, const char* counts, const char* extra);
++
++    std::string runId, traceId, design;
++    int64_t coarseCells;
++    int scale;
++    std::FILE *steps = nullptr, *batches = nullptr, *netRows = nullptr;
++    int rr = 0, batch = 0, costVersion = -1;  // costVersion counts the batches of the whole run
++    std::vector<SgrTraceNet> nets;
++    double sweepUs = 0, traceCommitUs = 0;
++};
++
++}  // namespace gr
+diff --git a/cpp_to_py/gpugr/gr/SgrStats.h b/cpp_to_py/gpugr/gr/SgrStats.h
+new file mode 100644
+index 0000000..c294bfd
+--- /dev/null
++++ b/cpp_to_py/gpugr/gr/SgrStats.h
+@@ -0,0 +1,51 @@
++#pragma once
++#include <array>
++#include <cstdint>
++#include <vector>
++
++namespace gr {
++
++// Kinds of kernel launch during run_ggr. Every cudaLaunchKernel is counted in exactly one.
++enum SgrLaunch {
++    SGR_PR,           // pattern routing: map reset and the routing kernel
++    SGR_COST,         // fine and coarse cost maps and their prefix sums
++    SGR_INIT,         // per batch / per net reset of the distance maps and the start cells
++    SGR_SETINF,       // from here to SGR_ROUTEFG: one attachment of GAMER
++    SGR_MINALL,
++    SGR_SWEEPLR,
++    SGR_SWEEPUD,
++    SGR_PATH,
++    SGR_ROUTEFG,
++    SGR_RIPUP,
++    SGR_MARK,         // overflow marking at the end of an iteration
++    SGR_OTHER,        // any other launch of the stock code (there is none today)
++    SGR_AUX,          // added for reporting (route lengths); not part of stock GGR
++    SGR_TRACE_COUNT,  // added in trace mode to count D; not part of stock GGR
++    SGR_NUM_LAUNCH
++};
++constexpr const char *SGR_LAUNCH_NAMES[SGR_NUM_LAUNCH] = {
++    "pr", "cost", "init", "setInf", "minall", "sweepLR", "sweepUD", "path", "routeFG", "ripup", "mark", "other",
++    "aux", "trace_count"};
++
++// Host-side statistics of one run_ggr. Always collected; no timer adds a synchronisation.
++struct SgrStats {
++    std::array<int64_t, SGR_NUM_LAUNCH> launches{};
++    void count(SgrLaunch kind, int64_t n = 1) { launches[kind] += n; }
++
++    std::vector<double> iterSec;  // per iteration, pattern routing first: the timer around GPURouter::route
++
++    // One entry per maze iteration, so entry k belongs to iterSec[k + 1].
++    std::vector<double> ripupSec;     // start of route() to the sync after the rip-up kernel
++    std::vector<double> batchGenSec;  // from there to the start of the batch loop
++    std::vector<double> mrSec;        // batch loop start to its last sync; includes the cost kernels
++    std::vector<double> costSec;      // trace mode only: all SGR_COST launches of the iteration
++    std::vector<int> mrNets, mrBatches, maxBatch;
++
++    // Used bytes of the whole device (cudaMemGetInfo): before GPURouter::initialize, and the
++    // largest value seen at the end of an iteration.
++    int64_t gpuBytesBaseline = 0, gpuBytesPeak = 0;
++
++    int routeBufOverflowNets = 0;  // set by GPURouter::recordRouteLen
++};
 +
 +}  // namespace gr

@@ -123,6 +123,19 @@ def test_init_weak_fails_while_unset(tmp_path, monkeypatch, capsys):
     assert "weak_mode" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("option", ["--trace-dir", "--dump-cost", "--run-id"])
+def test_no_sgr_params_excludes_measurement_options(option, capsys):
+    with pytest.raises(SystemExit) as error:
+        xplace_worker.main(["--design", "ispd19_test3", "--no-sgr-params", option, "x"])
+    assert error.value.code == 2 and "--no-sgr-params excludes" in capsys.readouterr().err
+
+
+def test_run_id_must_fit_a_csv_field(capsys):
+    with pytest.raises(SystemExit) as error:
+        xplace_worker.main(["--design", "ispd19_test3", "--run-id", "a,b"])
+    assert error.value.code == 2 and "--run-id" in capsys.readouterr().err
+
+
 GOOD = {"ispd18_test5": 0.5, "ispd19_test9": 0.3, "ispd19_test9_metal5": 0.9}
 
 
