@@ -42,7 +42,8 @@ struct Pick {
 };
 
 // The cell of smallest dist over the terminals with termDone[t] == 0; ties go to
-// the lower terminal, then the lower cell.
+// the lower terminal, then the lower cell. The latter relies on Terminal::cells being
+// ascending and unique.
 Pick selectTarget(const RerouteTask& task, const std::vector<char>& termDone, const int32_t* dist);
 
 // target, ..., the first cell with dist == 0, following prev. Consecutive cells

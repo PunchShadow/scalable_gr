@@ -44,5 +44,18 @@ void copyToHost(void* dst, const void* src, std::size_t bytes) {
     SGR_CUDA(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost));
 }
 
+void* pinnedAlloc(std::size_t bytes) {
+    void* p = nullptr;
+    SGR_CUDA(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+    return p;
+}
+
+void pinnedFree(void* p) noexcept {
+    const cudaError_t error = cudaFreeHost(p);
+    if (error == cudaSuccess) return;
+    cudaGetLastError();  // clear it, or checkLaunch would blame the next launch
+    std::fprintf(stderr, "cudaFreeHost: %s\n", cudaGetErrorString(error));
+}
+
 }  // namespace detail
 }  // namespace sgr

@@ -1,0 +1,96 @@
+// scalable-gr route: rip-up and reroute from a snapshot; writes DIR/solution.sol and
+// DIR/summary.json.
+
+#include <charconv>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+#include <vector>
+
+#include "app/commands.h"
+#include "app/router.h"
+
+namespace sgr {
+namespace {
+
+// "RR:B,RR:B,...", both integers of at least 0.
+std::vector<std::pair<int, int>> batchList(const std::string& text) {
+    std::vector<std::pair<int, int>> batches;
+    const char *at = text.data(), *end = at + text.size();
+    const auto number = [&](int& value) {
+        const auto [stop, error] = std::from_chars(at, end, value);
+        at = stop;
+        return error == std::errc() && value >= 0;
+    };
+    const auto skip = [&](char c) { return at != end && *at++ == c; };
+    do {
+        std::pair<int, int> batch;
+        if (!number(batch.first) || !skip(':') || !number(batch.second))
+            throw UsageError("--dump-batch must be a list RR:B,RR:B,...");
+        batches.push_back(batch);
+    } while (skip(','));
+    if (at != end) throw UsageError("--dump-batch must be a list RR:B,RR:B,...");
+    return batches;
+}
+
+RouterOptions routerOptions(const Options& given) {
+    RouterOptions o;
+    const auto text = [&](const char* name, std::string& value) {
+        if (given.count(name)) value = given.at(name);
+    };
+    text("--ripup", o.ripup);
+    text("--boundary", o.boundary);
+    text("--mode", o.mode);
+    text("--out", o.outDir);
+    text("--run-id", o.runId);
+    text("--variant", o.variant);
+    text("--anbe-params", o.anbeParams);
+    o.rrrIters = intOption(given, "--rrr-iters", o.rrrIters, 1);
+    o.rounds = intOption(given, "--rounds", o.rounds, 1);
+    o.gpu = intOption(given, "--gpu", o.gpu, 0);
+    if (given.count("--dump-batch")) o.dumpBatches = batchList(given.at("--dump-batch"));
+    try {
+        checkOptions(o);
+    } catch (const std::invalid_argument& error) {
+        throw UsageError(error.what());
+    }
+    return o;
+}
+
+}  // namespace
+
+int runRoute(const Args& args) {
+    const Options given =
+        parseOptions(args, {"--snapshot", "--out"},
+                     {"--ripup", "--boundary", "--rrr-iters", "--rounds", "--mode", "--gpu",
+                      "--run-id", "--variant", "--anbe-params", "--dump-batch"});
+    const RouterOptions options = routerOptions(given);
+    State state = loadState(given.at("--snapshot"));
+    // before the long part, to fail early
+    const std::filesystem::path dir = options.outDir;
+    std::filesystem::create_directories(dir);
+
+    RouterSummary summary;
+    try {
+        summary = runRouter(state, options);
+    } catch (const SelfCheckError& error) {
+        std::fprintf(stderr, "scalable-gr: %s\n", error.what());
+        return 4;
+    }
+    writeSolution((dir / "solution.sol").string(), toSolution(state, "scalable-gr", options.variant));
+    const std::string path = (dir / "summary.json").string();
+    std::ofstream file(path, std::ios::trunc);
+    file << toJson(summary);
+    file.close();
+    if (!file) throw std::runtime_error(path + ": write failed");
+
+    if (summary.failed_nets == 0) return 0;
+    std::fprintf(stderr, "scalable-gr: %lld nets are left unconnected\n",
+                 static_cast<long long>(summary.failed_nets));
+    return 3;
+}
+
+}  // namespace sgr

@@ -9,6 +9,7 @@
 #include "core/grid.h"
 #include "core/snapshot.h"
 #include "gpu/device.h"
+#include "stages/ripup.h"
 
 namespace sgr {
 
@@ -27,12 +28,24 @@ struct StepStat {
     double us;     // from an idle GPU to an idle GPU
 };
 
+// What one attachment step did for one net of the batch.
+struct AttachOutcome {
+    int task;  // index in the batch
+    int term;  // the terminal it attached, -1 if stalled
+    // As ref::backtrace: from the terminal to the routed set. A single cell when the
+    // terminal touches the routed set already, empty if stalled.
+    std::vector<cell_t> path;
+    bool finished;  // this was its last terminal
+    bool stalled;   // no unattached terminal is reachable; the net has left the batch
+};
+
 // The router's state on one GPU. All arrays are L*N*N in GGR indexing. Errors of
 // CUDA throw std::runtime_error, arrays of a wrong size std::invalid_argument.
 class Engine {
 public:
     // Limits of the grid, from arrays of fixed size in the kernels.
     static constexpr int MAX_LAYERS = 16, MAX_N = 2048;
+    static constexpr int MAX_ROUNDS = 64;  // of a schedule that runs until nothing changes
 
     Engine(const Grid& grid, const EngineConfig& config);
     Engine(const Engine&) = delete;  // the buffers refer to counters_
@@ -42,6 +55,9 @@ public:
     void uploadStatic(const Snapshot& snapshot);
     void uploadDemand(const Demand& demand);
     void downloadDemand(Demand& demand) const;
+    // Copies the demand of the given cells only, which may repeat; at most one launch.
+    void updateDemand(const Demand& demand, const std::vector<cell_t>& wireCells,
+                      const std::vector<cell_t>& viaCells);
 
     // Wire costs, via costs and prefix sums of the uploaded state; 3 launches.
     // Cells GGR has no use for hold GGR_INF_COST: in the wire costs layer 0 and the
@@ -70,6 +86,18 @@ public:
                      std::optional<int> rounds = std::nullopt);
     void downloadDist(std::vector<int32_t>& dist, std::vector<int32_t>& prev) const;
 
+    // Starts a batch: task i owns its ebox, which holds all its terminals, and its routed
+    // set is terms[0]. A batch of one exclusive task runs, in each step, as many rounds as
+    // change something, at most MAX_ROUNDS, instead of the configured number.
+    void beginBatch(const std::vector<const RerouteTask*>& tasks);
+    // One schedule; then every unfinished net attaches the terminal of ref::selectTarget by
+    // the path of ref::backtrace, and all cells of the terminal and along the path join its
+    // routed set. Outcomes come by ascending task. Synchronises once, except for a rare
+    // second time when a path has more cells than any before. The demand is not touched.
+    std::vector<AttachOutcome> attachStep(std::vector<StepStat>* stats = nullptr);
+    // No net has a terminal left to attach, stalled ones aside.
+    bool batchDone() const { return unfinishedNets_ == 0; }
+
     const Counters& counters() const { return counters_; }
     // Records the device memory in use, by any process, as cudaMemGetInfo sees it.
     void sampleMemory();
@@ -84,9 +112,19 @@ private:
     // sweep_kernels.cu; the counting versions add to stepCounts_.
     void launchSetSources(int count);
     void launchReset();
-    void launchVia(bool counting);
+    void launchVia(const char* name, bool counting);
     // The wire layers firstLayer, firstLayer + layerStep, ...
     void launchSweep(const char* name, int firstLayer, int layerStep, bool counting);
+
+    // The rounds after which nothing changes any more, at most MAX_ROUNDS.
+    void runUntilConverged(std::vector<StepStat>* stats);
+    // The three steps of one round in trace mode; returns the sum of their D.
+    int64_t traceRound(int round, std::vector<StepStat>& steps);
+
+    // attach_kernels.cu
+    void launchDemand(int wireCount, int viaCount);
+    void launchSelect();
+    void launchBacktrace();
 
     // Runs one launch between two syncs and reads its counts.
     template <class Launch>
@@ -110,6 +148,21 @@ private:
     DevBuf<cell_t> sources_;    // grows as needed
     DevBuf<int32_t> dist_, prev_;
     DevBuf<int64_t> stepCounts_;  // D and ties
+
+    DevBuf<int32_t> demandUpdate_;  // cells, then their values; grows as needed
+
+    // The batch of beginBatch. On the GPU it is one array: the first terminal of each net
+    // (nets + 1), the first cell of each terminal (terminals + 1), a flag per terminal
+    // that is 1 once attached, and the cells.
+    int batchNets_ = 0, batchTerms_ = 0;
+    bool batchExclusive_ = false;
+    std::vector<int> termsLeft_;  // to attach, by net; 0 once stalled
+    int unfinishedNets_ = 0;
+    DevBuf<int32_t> batch_;
+    DevBuf<int32_t> picks_;  // terminal (-1 for none) and target cell of each net
+    // By net: the attached terminal, the cells of the path, and its first pathSlot_ cells.
+    PinnedBuf<int32_t> attached_;
+    int pathSlot_ = 64;
 };
 
 }  // namespace sgr

@@ -23,7 +23,7 @@ struct Grid {
         return l * N * N + (vertical(l) ? x * N + y : y * N + x);
     }
 
-    void xyz(cell_t c, int& l, int& x, int& y) const {
+    SGR_HD void xyz(cell_t c, int& l, int& x, int& y) const {
         l = c / (N * N);
         const int across = c / N % N, along = c % N;
         x = vertical(l) ? across : along;
@@ -31,8 +31,8 @@ struct Grid {
     }
 
     // Same (x, y) one layer above / below; the caller keeps the layer in range.
-    cell_t up(cell_t c) const { return shift(c, 1); }
-    cell_t down(cell_t c) const { return shift(c, -1); }
+    SGR_HD cell_t up(cell_t c) const { return shift(c, 1); }
+    SGR_HD cell_t down(cell_t c) const { return shift(c, -1); }
 
     SGR_HD int alongLen(int l) const { return vertical(l) ? Y : X; }
     SGR_HD int acrossLen(int l) const { return vertical(l) ? X : Y; }
@@ -47,7 +47,7 @@ struct Grid {
     SGR_HD int cells() const { return L * N * N; }
 
 private:
-    cell_t shift(cell_t c, int dl) const {
+    SGR_HD cell_t shift(cell_t c, int dl) const {
         int l, x, y;
         xyz(c, l, x, y);
         return idx(l + dl, x, y);

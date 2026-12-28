@@ -108,6 +108,16 @@ TEST_CASE("cost rises with usage") {
     requirePrefixMatchesReference(g, c);
 }
 
+TEST_CASE("costs of a later iteration") {
+    const Snapshot s = makeS1();
+    const Grid& g = s.grid;
+    const Costs c = costsOf(s, {s.wires, s.vias}, scheduleFor(s, 2, 3));  // slope 4, short 35
+    // int(3 * 100 / 4) = 75; remain = 4 - (3 + 1 + 1.5 * sqrt(0.5)) = -1.06066;
+    // 100 + 75 / (1 + exp(4 * -1.06066)) * 35 = 100 + 2625 / 1.01437 = 2687.8
+    REQUIRE(c.wire[g.idx(2, 4, 1)] == 2687);
+    REQUIRE(c.via[g.idx(1, 4, 5)] == 8000);  // 400 * (20 + 2/65537): myExp(4 * 4) = 65536
+}
+
 TEST_CASE("computeCosts uses the per-layer costs of each call") {
     const Snapshot s = makeS1();
     const cell_t overflowed = s.grid.idx(2, 4, 1);

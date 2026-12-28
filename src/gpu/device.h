@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -44,6 +45,8 @@ void deviceFree(void* p) noexcept;
 void deviceZero(void* p, std::size_t bytes);
 void copyToDevice(void* dst, const void* src, std::size_t bytes);
 void copyToHost(void* dst, const void* src, std::size_t bytes);
+void* pinnedAlloc(std::size_t bytes);
+void pinnedFree(void* p) noexcept;
 }  // namespace detail
 
 // An array in device memory, uninitialised at first. The Counters must outlive it.
@@ -96,6 +99,26 @@ private:
 
     Counters* counters_ = nullptr;
     T* data_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+// Page-locked host memory that kernels write directly, under the same address. What
+// they wrote is there after a synchronisation, without a copy.
+template <class T>
+class PinnedBuf {
+public:
+    PinnedBuf() = default;
+    explicit PinnedBuf(std::size_t size)
+        : data_(static_cast<T*>(detail::pinnedAlloc(size * sizeof(T)))), size_(size) {}
+    T* get() { return data_.get(); }
+    const T* get() const { return data_.get(); }
+    std::size_t size() const { return size_; }
+
+private:
+    struct Free {
+        void operator()(T* p) const noexcept { detail::pinnedFree(p); }
+    };
+    std::unique_ptr<T, Free> data_;
     std::size_t size_ = 0;
 };
 

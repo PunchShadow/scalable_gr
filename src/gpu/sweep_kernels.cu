@@ -235,10 +235,10 @@ void Engine::launchReset() {
     SGR_LAUNCH(counters_, "reset", resetKernel<<<blocksFor(grid_.cells()), CELL_THREADS>>>(v));
 }
 
-void Engine::launchVia(bool counting) {
+void Engine::launchVia(const char* name, bool counting) {
     const View v{grid_, owner_.get(), finished_.get(), dist_.get(), prev_.get(), stepCounts_.get()};
     const auto kernel = counting ? viaKernel<true> : viaKernel<false>;
-    SGR_LAUNCH(counters_, "via",
+    SGR_LAUNCH(counters_, name,
                kernel<<<blocksFor(grid_.X * grid_.Y), CELL_THREADS>>>(v, viaCost_.get()));
 }
 

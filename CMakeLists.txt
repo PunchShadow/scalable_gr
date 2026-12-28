@@ -54,7 +54,8 @@ endif()
 
 enable_testing()
 
-add_executable(sgr_tests ${SGR_TEST_SOURCES})
+# router.cpp is the part of the app that the tests call directly.
+add_executable(sgr_tests ${SGR_TEST_SOURCES} src/app/router.cpp)
 target_include_directories(sgr_tests PRIVATE src tests/cpp)
 target_link_libraries(sgr_tests PRIVATE ${SGR_LIBS})
 add_test(NAME cpp COMMAND sgr_tests)

@@ -1,0 +1,552 @@
+// The attachment loop against the CPU reference, and the whole router on small cases.
+
+#include <algorithm>
+#include <catch2/catch.hpp>
+#include <cstdint>
+#include <map>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "app/router.h"
+#include "gpu/engine.h"
+#include "ref/cpu_maze.h"
+#include "state_helpers.h"
+
+using namespace sgr;
+
+namespace {
+
+int below(std::mt19937& rng, int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); }
+
+// ---- one batch on the engine and on the reference
+
+struct Batch {
+    Grid g;
+    std::vector<int32_t> cost, viaCost;
+    std::vector<RerouteTask> tasks;
+    int rounds = 5;
+};
+
+std::vector<const RerouteTask*> pointers(const std::vector<RerouteTask>& tasks) {
+    std::vector<const RerouteTask*> result;
+    for (const RerouteTask& t : tasks) result.push_back(&t);
+    return result;
+}
+
+RerouteTask taskWith(int net, const Box& ebox, std::vector<std::vector<cell_t>> terms) {
+    RerouteTask t;
+    t.net = net;
+    t.box = t.ebox = ebox;
+    for (std::vector<cell_t>& cells : terms) {
+        std::sort(cells.begin(), cells.end());
+        cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
+        t.terms.push_back({cells});
+    }
+    return t;
+}
+
+// The S1 grid with every valid edge 100, the others blocked, every via 400.
+Batch uniformBatch() {
+    Batch b;
+    b.g = makeS1().grid;
+    b.cost.assign(b.g.cells(), GGR_INF_COST);
+    b.viaCost.assign(b.g.cells(), 400);
+    for (cell_t e = 0; e < b.g.cells(); ++e)
+        if (b.g.validEdge(e)) b.cost[e] = 100;
+    return b;
+}
+
+// Boxes that tile the layout, with 1 to 6 terminals of 1 to 4 cells each; of one
+// cell for a single round, which then leaves many nets stalled.
+Batch randomBatch(std::mt19937& rng, const Grid& g, int maxCost, int rounds) {
+    Batch b;
+    b.g = g;
+    b.rounds = rounds;
+    b.cost.resize(g.cells());
+    b.viaCost.resize(g.cells());
+    for (int32_t& v : b.cost) v = below(rng, 20) == 0 ? GGR_INF_COST : 1 + below(rng, maxCost);
+    for (int32_t& v : b.viaCost) v = 1 + below(rng, maxCost);
+    const int width = 1 + below(rng, 20), height = 1 + below(rng, 20);
+    for (int lx = 0; lx < g.X; lx += width)
+        for (int ly = 0; ly < g.Y; ly += height) {
+            const Box box{lx, ly, std::min(lx + width, g.X) - 1, std::min(ly + height, g.Y) - 1};
+            std::vector<std::vector<cell_t>> terms(1 + below(rng, 6));
+            for (auto& cells : terms)
+                for (int k = rounds == 1 ? 1 : 1 + below(rng, 4); k > 0; --k)
+                    cells.push_back(g.idx(below(rng, g.L), lx + below(rng, box.ux - lx + 1),
+                                          ly + below(rng, box.uy - ly + 1)));
+            b.tasks.push_back(taskWith(static_cast<int>(b.tasks.size()), box, std::move(terms)));
+        }
+    return b;
+}
+
+// What Engine::beginBatch and attachStep have to do, one net at a time.
+class CpuBatch {
+public:
+    explicit CpuBatch(const Batch& b) : b_(b), prefix_(b.g.cells(), 0) {
+        ref::buildPrefix(b.g, b.cost.data(), prefix_.data());
+        dist.assign(b.g.cells(), INF_DIST);
+        for (cell_t c = 0; c < b.g.cells(); ++c) prev.push_back(c);
+        for (const RerouteTask& t : b.tasks) {
+            termDone_.emplace_back(t.terms.size(), 0);
+            attach(static_cast<int>(termDone_.size()) - 1, 0);
+        }
+    }
+
+    bool finished(int i) const {
+        return stalled_.count(i) ||
+               std::count(termDone_[i].begin(), termDone_[i].end(), 0) == 0;
+    }
+
+    std::vector<AttachOutcome> step(int rounds) {
+        std::vector<AttachOutcome> outcomes;
+        for (int i = 0; i < static_cast<int>(b_.tasks.size()); ++i) {
+            const RerouteTask& t = b_.tasks[i];
+            if (finished(i)) {  // its box is cleared by the reset
+                forBox(t.ebox, [&](cell_t c) {
+                    dist[c] = INF_DIST;
+                    prev[c] = c;
+                });
+                continue;
+            }
+            ref::runSchedule(b_.g, prefix_.data(), b_.viaCost.data(), t.ebox, rounds, dist.data(),
+                             prev.data());
+            const ref::Pick pick = ref::selectTarget(t, termDone_[i], dist.data());
+            if (pick.term < 0) {
+                stalled_[i] = true;
+                outcomes.push_back({i, -1, {}, false, true});
+                continue;
+            }
+            const auto path = ref::backtrace(b_.g, pick.target, dist.data(), prev.data());
+            targetDist.push_back(dist[pick.target]);
+            pathCost.push_back(ref::pathCost(b_.g, prefix_.data(), b_.viaCost.data(), path));
+            const NetRoute route = ref::pathToRoute(b_.g, path);
+            for (std::size_t w = 0; w < route.wires.size(); w += 2)
+                for (int k = 0; k <= route.wires[w + 1]; ++k) dist[route.wires[w] + k] = 0;
+            for (cell_t c : route.vias) dist[c] = dist[b_.g.up(c)] = 0;
+            attach(i, pick.term);
+            outcomes.push_back({i, pick.term, path, finished(i), false});
+        }
+        return outcomes;
+    }
+
+    std::vector<int32_t> dist, prev;
+    std::vector<int64_t> targetDist, pathCost;  // of every attachment so far
+
+private:
+    void attach(int i, int term) {
+        termDone_[i][term] = 1;
+        for (cell_t c : b_.tasks[i].terms[term].cells) dist[c] = 0;
+    }
+    template <class F>
+    void forBox(const Box& box, F f) {
+        for (int l = 0; l < b_.g.L; ++l)
+            for (int x = box.lx; x <= box.ux; ++x)
+                for (int y = box.ly; y <= box.uy; ++y) f(b_.g.idx(l, x, y));
+    }
+
+    const Batch& b_;
+    std::vector<int64_t> prefix_;
+    std::vector<std::vector<char>> termDone_;
+    std::map<int, bool> stalled_;
+};
+
+void requireSame(const std::vector<AttachOutcome>& gpu, const std::vector<AttachOutcome>& cpu) {
+    REQUIRE(gpu.size() == cpu.size());
+    for (std::size_t i = 0; i < cpu.size(); ++i) {
+        INFO("outcome " << i << " of task " << cpu[i].task);
+        REQUIRE(gpu[i].task == cpu[i].task);
+        REQUIRE(gpu[i].term == cpu[i].term);
+        REQUIRE(gpu[i].path == cpu[i].path);
+        REQUIRE(gpu[i].finished == cpu[i].finished);
+        REQUIRE(gpu[i].stalled == cpu[i].stalled);
+    }
+}
+
+EngineConfig configOf(const Batch& b, bool trace = false) {
+    EngineConfig config;
+    config.rounds = b.rounds;
+    config.trace = trace;
+    return config;
+}
+
+int64_t launches(const Engine& e, const std::string& name) {
+    const auto it = e.counters().launches.find(name);
+    return it == e.counters().launches.end() ? 0 : static_cast<int64_t>(it->second);
+}
+
+// ---- the whole router
+
+RouterOptions opts(const std::string& ripup, const std::string& boundary) {
+    RouterOptions o;
+    o.ripup = ripup;
+    o.boundary = boundary;
+    return o;
+}
+
+struct Point {
+    int x, y;
+};
+
+// The S1 design with the given nets instead of its own, none of them routed yet.
+State unroutedState(const std::vector<std::vector<Point>>& nets) {
+    Snapshot s = makeS1();
+    s.wires.assign(s.grid.cells(), 0);
+    s.vias.assign(s.grid.cells(), 0);
+    s.netPinOff = s.pinApOff = {0};
+    s.apCell.clear();
+    s.wireSeg.clear();
+    s.viaCell.clear();
+    s.netBox.clear();
+    for (const auto& pins : nets) {
+        for (const Point& p : pins) {
+            s.apCell.push_back(s.grid.idx(0, p.x, p.y));
+            s.pinApOff.push_back(static_cast<int32_t>(s.apCell.size()));
+        }
+        s.netPinOff.push_back(static_cast<int32_t>(s.pinApOff.size()) - 1);
+        s.netBox.insert(s.netBox.end(), {0, 0, s.grid.X - 1, s.grid.Y - 1});
+    }
+    s.netNoroute.assign(nets.size(), 0);
+    s.ovflNet.assign(nets.size(), 1);
+    s.netWireOff.assign(nets.size() + 1, 0);
+    s.netViaOff.assign(nets.size() + 1, 0);
+    return makeState(std::move(s));
+}
+
+int64_t total(const std::vector<int32_t>& v) {
+    int64_t sum = 0;
+    for (int32_t x : v) sum += x;
+    return sum;
+}
+
+void requireSameRoutes(const State& a, const State& b) {
+    const Solution x = toSolution(a, "r", "v"), y = toSolution(b, "r", "v");
+    REQUIRE(x.netWireOff == y.netWireOff);
+    REQUIRE(x.wireSeg == y.wireSeg);
+    REQUIRE(x.netViaOff == y.netViaOff);
+    REQUIRE(x.viaCell == y.viaCell);
+}
+
+void requireRouted(const State& st) {
+    for (const Net& n : st.nets)
+        if (!n.noroute) {
+            INFO("net " << n.id);
+            REQUIRE(connected(st.snap.grid, n));
+        }
+    const Demand d = rebuildDemand(st);
+    REQUIRE((d.wires == st.demand.wires));
+    REQUIRE((d.vias == st.demand.vias));
+}
+
+}  // namespace
+
+TEST_CASE("attachment steps equal the CPU reference; paths stay in their ebox") {
+    std::mt19937 rng(21);
+    int attached = 0, stalled = 0, empty = 0, longest = 0;
+    for (int trial = 0; trial < 24; ++trial) {
+        const Grid g{trial % 2 ? 9 : 4, 10 + below(rng, 30), 10 + below(rng, 30),
+                     40 + below(rng, 3), trial / 2 % 2};
+        // every third with many ties
+        const Batch b = randomBatch(rng, g, trial % 3 ? 500 : 3, 1 + trial % 5);
+        const bool trace = trial % 4 == 3;
+        INFO("trial " << trial);
+        Engine e(g, configOf(b, trace));
+        e.loadCosts(b.cost, b.viaCost);
+        e.beginBatch(pointers(b.tasks));
+        CpuBatch cpu(b);
+        std::size_t mostTerms = 1;
+        for (const RerouteTask& t : b.tasks) mostTerms = std::max(mostTerms, t.terms.size());
+
+        std::size_t steps = 0;
+        std::vector<StepStat> stats;
+        while (!e.batchDone()) {
+            REQUIRE(++steps < mostTerms);
+            const auto outcomes = e.attachStep(trace ? &stats : nullptr);
+            requireSame(outcomes, cpu.step(b.rounds));
+            if (trace) REQUIRE(stats.size() == 2u + 3u * b.rounds);
+            for (const AttachOutcome& o : outcomes) {
+                attached += o.term >= 0;
+                stalled += o.stalled;
+                empty += o.path.size() == 1;
+                longest = std::max(longest, static_cast<int>(o.path.size()));
+                for (cell_t c : o.path) {
+                    int l, x, y;
+                    g.xyz(c, l, x, y);
+                    const Box& box = b.tasks[o.task].ebox;
+                    REQUIRE((box.lx <= x && x <= box.ux && box.ly <= y && y <= box.uy));
+                }
+            }
+            std::vector<int32_t> dist, prev;
+            e.downloadDist(dist, prev);
+            REQUIRE((dist == cpu.dist));
+            REQUIRE((prev == cpu.prev));
+        }
+        for (std::size_t i = 0; i < b.tasks.size(); ++i) REQUIRE(cpu.finished(static_cast<int>(i)));
+        for (std::size_t i = 0; i < cpu.pathCost.size(); ++i)
+            REQUIRE(cpu.pathCost[i] <= cpu.targetDist[i]);
+        REQUIRE(launches(e, "select") == static_cast<int64_t>(steps));
+        REQUIRE(launches(e, "backtrace") == static_cast<int64_t>(steps));
+    }
+    CAPTURE(attached, stalled, empty, longest);
+    REQUIRE(attached > 500);
+    REQUIRE(stalled > 20);
+    REQUIRE(empty > 20);
+    REQUIRE(longest > 5);
+}
+
+TEST_CASE("targets at equal dist: lower terminal, then lower cell") {
+    Batch b = uniformBatch();
+    const Grid& g = b.g;
+    const auto pin = [&](int x, int y) { return g.idx(0, x, y); };
+    // task 0: terminal 1 has the higher cell; task 1: two cells of one terminal
+    b.tasks = {taskWith(0, {1, 1, 9, 1}, {{pin(5, 1)}, {pin(9, 1)}, {pin(1, 1)}}),
+               taskWith(1, {1, 3, 9, 3}, {{pin(5, 3)}, {pin(3, 3), pin(7, 3)}})};
+    Engine e(g, configOf(b));
+    e.loadCosts(b.cost, b.viaCost);
+    e.beginBatch(pointers(b.tasks));
+    CpuBatch cpu(b);
+    const auto first = e.attachStep();
+    requireSame(first, cpu.step(b.rounds));
+    REQUIRE(cpu.targetDist == std::vector<int64_t>{2000, 1800});
+    REQUIRE(first[0].term == 1);
+    REQUIRE(first[0].path.front() == pin(9, 1));
+    REQUIRE(first[1].term == 1);
+    REQUIRE(first[1].path.front() == pin(3, 3));
+    REQUIRE(first[1].finished);
+    REQUIRE_FALSE(e.batchDone());
+    const auto second = e.attachStep();
+    REQUIRE(second.size() == 1);
+    REQUIRE(second[0].term == 2);
+    REQUIRE(e.batchDone());
+    REQUIRE_THROWS_AS(e.attachStep(), std::logic_error);
+}
+
+TEST_CASE("a path of more cells than expected is downloaded in full") {
+    // a staircase of cheap edges between expensive ones
+    Batch b;
+    b.g = {3, 60, 60, 64, 0};
+    b.rounds = 120;  // a step of the staircase takes two
+    b.cost.assign(b.g.cells(), 100000);
+    b.viaCost.assign(b.g.cells(), 1);
+    for (int i = 0; i < 59; ++i) {
+        b.cost[b.g.idx(2, i, i)] = 1;      // (i, i) -> (i + 1, i)
+        b.cost[b.g.idx(1, i + 1, i)] = 1;  // (i + 1, i) -> (i + 1, i + 1)
+    }
+    b.tasks = {taskWith(0, {0, 0, 59, 59}, {{b.g.idx(0, 0, 0)}, {b.g.idx(0, 59, 59)}})};
+    Engine e(b.g, configOf(b));
+    e.loadCosts(b.cost, b.viaCost);
+    e.beginBatch(pointers(b.tasks));
+    CpuBatch cpu(b);
+    const auto outcomes = e.attachStep();
+    requireSame(outcomes, cpu.step(b.rounds));
+    REQUIRE(outcomes[0].path.size() > 200);
+    REQUIRE(launches(e, "select") == 1);
+    REQUIRE(launches(e, "backtrace") == 2);  // the second with room for the path
+    std::vector<int32_t> dist, prev;
+    e.downloadDist(dist, prev);
+    REQUIRE((dist == cpu.dist));
+}
+
+TEST_CASE("exclusive batches sweep until nothing changes") {
+    Batch b = uniformBatch();
+    b.rounds = 1;
+    const Box all{0, 0, b.g.X - 1, b.g.Y - 1};
+    b.tasks = {taskWith(0, all, {{b.g.idx(0, 2, 7)}, {b.g.idx(0, 9, 3)}})};
+    b.tasks[0].exclusive = true;
+    const bool trace = GENERATE(false, true);
+    Engine e(b.g, configOf(b, trace));
+    e.loadCosts(b.cost, b.viaCost);
+    e.beginBatch(pointers(b.tasks));
+    std::vector<StepStat> stats;
+    const auto outcomes = e.attachStep(trace ? &stats : nullptr);
+    // as many rounds as it takes leave the same dist as far more than that
+    CpuBatch cpu(b);
+    requireSame(outcomes, cpu.step(20));
+    REQUIRE_FALSE(outcomes[0].stalled);
+    std::vector<int32_t> dist, prev;
+    e.downloadDist(dist, prev);
+    REQUIRE((dist == cpu.dist));
+    if (trace) {
+        REQUIRE(stats.size() % 3 == 2);
+        for (std::size_t i = 2; i < stats.size(); i += 3) {
+            const bool last = i + 3 == stats.size();
+            REQUIRE((stats[i].D + stats[i + 1].D + stats[i + 2].D == 0) == last);
+        }
+    } else {
+        REQUIRE(launches(e, "converge") >= 4);  // two launches per round
+        REQUIRE(launches(e, "converge") < 2 * 20);
+        REQUIRE(launches(e, "via") == 1);
+    }
+}
+
+TEST_CASE("beginBatch rejects tasks the kernels cannot handle") {
+    const Batch b = uniformBatch();
+    Engine e(b.g, {});
+    REQUIRE(e.batchDone());
+    const Box box{1, 1, 4, 4};
+    const RerouteTask outside = taskWith(0, box, {{b.g.idx(0, 1, 1)}, {b.g.idx(0, 5, 1)}});
+    REQUIRE_THROWS_AS(e.beginBatch({&outside}), std::invalid_argument);
+    const RerouteTask offGrid = taskWith(0, box, {{b.g.idx(0, 1, 1)}, {b.g.cells()}});
+    REQUIRE_THROWS_AS(e.beginBatch({&offGrid}), std::invalid_argument);
+    const RerouteTask noTerms = taskWith(0, box, {});
+    REQUIRE_THROWS_AS(e.beginBatch({&noTerms}), std::invalid_argument);
+    const RerouteTask single = taskWith(0, box, {{b.g.idx(0, 1, 1)}});
+    e.beginBatch({&single});
+    REQUIRE(e.batchDone());
+}
+
+TEST_CASE("updateDemand uploads the given cells only") {
+    const Snapshot s = makeS1();
+    const Grid& g = s.grid;
+    Engine e(g, {});
+    Demand d{s.wires, s.vias};
+    e.uploadDemand(d);
+    const cell_t w = g.idx(2, 4, 5), v = g.idx(1, 4, 5);
+    d.wires[w] += 3;
+    d.vias[v] += 2;
+    Demand expected = d;
+    d.wires[w + 1] += 1;  // not in the list
+    e.updateDemand(d, {w, w}, {v});
+    Demand back;
+    e.downloadDemand(back);
+    REQUIRE((back.wires == expected.wires));
+    REQUIRE((back.vias == expected.vias));
+    e.updateDemand(d, {}, {});
+    REQUIRE(launches(e, "demand") == 1);
+    REQUIRE_THROWS_AS(e.updateDemand(d, {g.cells()}, {}), std::invalid_argument);
+}
+
+TEST_CASE("SS routes S1 to a connected, consistent solution") {
+    State st = stateFromS1();
+    const RouterSummary s = runRouter(st, opts("net", "pad=0"));
+    REQUIRE(s.nets_rerouted == 4);
+    REQUIRE(s.failed_nets == 0);
+    requireRouted(st);
+    REQUIRE(st.nets[3].route.wires == stateFromS1().nets[3].route.wires);  // not ripped up
+    REQUIRE(st.nets[3].route.vias == stateFromS1().nets[3].route.vias);
+    REQUIRE(s.wire_edges_ripped == 26);
+    REQUIRE(s.vias_ripped == 14);
+    REQUIRE(s.attachments == 5);  // three nets of two pins, one of three
+    REQUIRE(s.requeued == 0);
+    // nets 0, 1 and 2 share cells of the row y = 1; net 5 overlaps net 2 and joins net 0
+    REQUIRE(s.batches == 3);
+    REQUIRE(s.max_batch == 2);
+    REQUIRE(s.ovfl_nets_before == 4);
+    const std::vector<char> after = overflowNets(st);
+    REQUIRE(s.ovfl_nets_after == std::count(after.begin(), after.end(), 1));
+    REQUIRE(s.snapshot_hash == st.snap.stateHash());
+    REQUIRE(s.peak_gpu_bytes > 0);
+    REQUIRE(s.peak_alloc_bytes > 0);
+
+    REQUIRE(s.launches_total > 0);
+    uint64_t sum = 0;
+    for (const auto& [name, count] : s.launches) sum += count;
+    REQUIRE(s.launches_total == sum);
+    REQUIRE(s.launches.at("cost_wire") == static_cast<uint64_t>(s.batches));  // one cost version each
+
+    REQUIRE(s.rr_s > 0);
+    REQUIRE(s.ripup_s + s.boundary_s + s.batching_s + s.maze_s <= s.rr_s);
+}
+
+TEST_CASE("deterministic, and the same in trace mode") {
+    State first = stateFromS1(), second = stateFromS1(), traced = stateFromS1();
+    RouterOptions o = opts("net", "pad=1");
+    o.rrrIters = 3;
+    runRouter(first, o);
+    runRouter(second, o);
+    requireSameRoutes(first, second);
+    o.mode = "trace";
+    const RouterSummary s = runRouter(traced, o);
+    requireSameRoutes(first, traced);
+    REQUIRE(s.launches.count("sweep_h") == 1);
+    REQUIRE(s.launches.count("sweep_hv") == 0);
+    requireRouted(first);
+}
+
+TEST_CASE("no overflow means nothing to do") {
+    Snapshot snap = makeS1();
+    for (float& c : snap.capacity)
+        if (c > 0) c = 100;
+    snap.netNoroute[5] = 1;
+    State st = makeState(snap);
+    const RouterSummary s = runRouter(st, opts("net", "pad=0"));
+    REQUIRE(s.nets_rerouted == 0);
+    REQUIRE(s.batches == 0);
+    REQUIRE(s.launches_total == 0);
+    requireSameRoutes(st, makeState(snap));
+}
+
+TEST_CASE("coincident pins attach with an empty path") {
+    State st = unroutedState({{{2, 2}, {2, 2}, {8, 2}}});
+    const RouterSummary s = runRouter(st, opts("net", "pad=0"));
+    REQUIRE(s.attachments == 2);
+    REQUIRE(s.failed_nets == 0);
+    requireRouted(st);
+    // only the path from (2, 2) to (8, 2)
+    const Grid& g = st.snap.grid;
+    REQUIRE(st.demand.vias[g.idx(0, 2, 2)] == 1);
+    REQUIRE(total(st.demand.vias) == 4);
+    REQUIRE(total(st.demand.wires) == 6);
+}
+
+TEST_CASE("stalled net is requeued and still ends connected") {
+    // One round cannot turn a corner: the horizontal sweep of a round does not reach the
+    // vertical one before a via step. Three larger boxes do not change that; the fourth
+    // retry is exclusive and sweeps until nothing changes.
+    State st = unroutedState({{{2, 7}, {9, 3}}, {{1, 1}, {10, 1}}});
+    RouterOptions o = opts("net", "pad=0");
+    o.rounds = 1;
+    o.mode = GENERATE("timed", "trace");
+    const RouterSummary s = runRouter(st, o);
+    REQUIRE(s.requeued == 4);
+    REQUIRE(s.batches == 5);  // both nets in the first
+    REQUIRE(s.max_batch == 2);
+    REQUIRE(s.attachments == 2);
+    REQUIRE(s.failed_nets == 0);
+    requireRouted(st);
+}
+
+TEST_CASE("later batches see the demand of earlier ones") {
+    // Six equal nets in a row of capacity 4: with the demand of the others in the costs
+    // they cannot all stay on one layer.
+    const std::vector<Point> net{{1, 4}, {10, 4}};
+    State st = unroutedState({net, net, net, net, net, net});
+    const RouterSummary s = runRouter(st, opts("net", "pad=2"));
+    REQUIRE(s.batches == 6);
+    requireRouted(st);
+    int32_t most = 0;
+    for (int32_t w : st.demand.wires) most = std::max(most, w);
+    REQUIRE(most < 6);
+    REQUIRE(s.launches.at("demand") == 6);
+}
+
+TEST_CASE("inconsistent demand fails the self-check") {
+    State st = stateFromS1();
+    ++st.demand.wires[st.snap.grid.idx(3, 5, 5)];
+    REQUIRE_THROWS_AS(runRouter(st, opts("net", "pad=0")), SelfCheckError);
+}
+
+TEST_CASE("router options are checked") {
+    const auto fails = [](const RouterOptions& o, const std::string& message) {
+        State st = stateFromS1();
+        REQUIRE_THROWS_WITH(runRouter(st, o), Catch::Contains(message));
+        requireSameRoutes(st, stateFromS1());
+    };
+    fails(opts("edge", "pad=0"), "--ripup edge is not available in this build yet");
+    fails(opts("net", "anbe"), "--boundary anbe is not available in this build yet");
+    fails(opts("all", "pad=0"), "--ripup must be");
+    for (const char* boundary : {"pad", "pad=", "pad=-1", "pad=1x", "", "box"})
+        fails(opts("net", boundary), "--boundary must be");
+    RouterOptions o;
+    o.anbeParams = "f";
+    fails(o, "--anbe-params is not available in this build yet");
+    o = {};
+    o.dumpBatches = {{1, 0}};
+    fails(o, "--dump-batch is not available in this build yet");
+    o = {};
+    o.mode = "fast";
+    fails(o, "--mode must be");
+}

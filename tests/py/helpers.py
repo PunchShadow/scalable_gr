@@ -4,7 +4,7 @@ import os
 import pathlib
 import subprocess
 
-from sgr import xplace_worker
+from sgr import snapio, synth, xplace_worker
 
 SGR = pathlib.Path(__file__).resolve().parents[2]
 ROOT = SGR.parent
@@ -25,6 +25,29 @@ def run_check(snapshot, solution=None):
     if solution is not None:
         command += ["--solution", str(solution)]
     return json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
+
+
+def s1_snap(tmp_path):
+    """Write the synthetic case S1 and return the path of its snapshot."""
+    path = pathlib.Path(tmp_path) / "s1.snap"
+    snapio.write_snapshot(path, synth.make_s1())
+    return path
+
+
+def route_command(snapshot, out_dir, gpu=SGR_GPU, **opts):
+    """The command line of `scalable-gr route`; rrr_iters=2 -> --rrr-iters 2."""
+    command = [str(CHECK_BIN), "route", "--snapshot", str(snapshot), "--out", str(out_dir)]
+    for key, value in dict(gpu=gpu, **opts).items():
+        command += ["--" + key.replace("_", "-"), str(value)]
+    return command
+
+
+def run_route(snapshot, out_dir, **opts):
+    """Route a snapshot and check the solution: {"summary": ..., "check": ...}."""
+    subprocess.run(route_command(snapshot, out_dir, **opts), check=True)
+    out_dir = pathlib.Path(out_dir)
+    return {"summary": json.loads((out_dir / "summary.json").read_text()),
+            "check": run_check(snapshot, out_dir / "solution.sol")}
 
 
 def is_stale(target, sources):

@@ -39,6 +39,13 @@ def test_cost_matches_xplace(snap_ispd19_test3_z, tmp_path):
         diff = np.abs(ours.astype(np.int64) - theirs)
         assert (diff == 0).mean() >= 0.9999 and diff.max() <= 1, name
 
+    # not only bare wire lengths: congestion adds to many of the compared costs
+    snap = snapio.read_snapshot(snap_ispd19_test3_z)
+    capacity, length = (snap[k].reshape(cost.shape)[1:, :, :-1] for k in ("capacity", "wireDist"))
+    wire = cost[1:, :, :-1]
+    congested = (capacity >= 0.01) & (wire < INF_COST) & (wire > length)
+    assert congested.sum() >= 1000
+
 
 @pytest.mark.gpu
 def test_worker_fails_without_a_cost_dump(tmp_path):

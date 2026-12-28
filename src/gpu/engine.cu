@@ -14,6 +14,14 @@ uint64_t usedDeviceBytes() {
     return total - free;
 }
 
+// Copies to the start of a buffer, which is replaced by a larger one when too small.
+template <class T>
+void uploadGrowing(DevBuf<T>& buf, Counters& counters, const std::vector<T>& from) {
+    if (from.empty()) return;
+    if (from.size() > buf.size()) buf = DevBuf<T>(counters, from.size() + from.size() / 2);
+    detail::copyToDevice(buf.get(), from.data(), from.size() * sizeof(T));
+}
+
 }  // namespace
 
 Engine::Engine(const Grid& grid, const EngineConfig& config) : grid_(grid), config_(config) {
@@ -57,6 +65,24 @@ void Engine::uploadDemand(const Demand& demand) {
 void Engine::downloadDemand(Demand& demand) const {
     wires_.download(demand.wires);
     vias_.download(demand.vias);
+}
+
+void Engine::updateDemand(const Demand& demand, const std::vector<cell_t>& wireCells,
+                          const std::vector<cell_t>& viaCells) {
+    const std::size_t cells = grid_.cells();
+    if (demand.wires.size() != cells || demand.vias.size() != cells)
+        throw std::invalid_argument("the demand is not that of the engine's grid");
+    std::vector<int32_t> update(wireCells);
+    update.insert(update.end(), viaCells.begin(), viaCells.end());
+    for (cell_t c : update)
+        if (c < 0 || c >= grid_.cells())
+            throw std::invalid_argument("demand cell " + std::to_string(c) + " is not in the grid");
+    if (update.empty()) return;
+    update.reserve(2 * update.size());
+    for (cell_t c : wireCells) update.push_back(demand.wires[c]);
+    for (cell_t c : viaCells) update.push_back(demand.vias[c]);
+    uploadGrowing(demandUpdate_, counters_, update);
+    launchDemand(static_cast<int>(wireCells.size()), static_cast<int>(viaCells.size()));
 }
 
 void Engine::computeCosts(const CostParams& params) {
@@ -108,9 +134,7 @@ void Engine::setSources(const std::vector<cell_t>& cells) {
     for (cell_t c : cells)
         if (c < 0 || c >= grid_.cells())
             throw std::invalid_argument("source cell " + std::to_string(c) + " is not in the grid");
-    if (cells.size() > sources_.size()) sources_ = DevBuf<cell_t>(counters_, cells.size());
-    if (!cells.empty())
-        detail::copyToDevice(sources_.get(), cells.data(), cells.size() * sizeof(cell_t));
+    uploadGrowing(sources_, counters_, cells);
     launchSetSources(static_cast<int>(cells.size()));
 }
 
@@ -135,37 +159,150 @@ StepStat Engine::traceStep(char axis, int round, Launch launch) {
     return {axis, round, counts[0], counts[1], us};
 }
 
+int64_t Engine::traceRound(int round, std::vector<StepStat>& steps) {
+    const int firstV = grid_.vertical(1) ? 1 : 2, firstH = 3 - firstV;
+    steps.push_back(traceStep('H', round, [&] { launchSweep("sweep_h", firstH, 2, true); }));
+    steps.push_back(traceStep('V', round, [&] { launchSweep("sweep_v", firstV, 2, true); }));
+    steps.push_back(traceStep('Z', round, [&] { launchVia("via", true); }));
+    int64_t changed = 0;
+    for (std::size_t i = steps.size() - 3; i < steps.size(); ++i) changed += steps[i].D;
+    return changed;
+}
+
 void Engine::runSchedule(std::vector<StepStat>* stats, std::optional<int> rounds) {
     const int count = rounds.value_or(config_.rounds);
     if (count < 0) throw std::invalid_argument("negative number of rounds");
     if (!config_.trace) {
         if (stats) throw std::invalid_argument("step statistics need trace mode");
         launchReset();
-        launchVia(false);
+        launchVia("via", false);
         for (int round = 0; round < count; ++round) {
             // H and V work on different layers, so their order does not matter
             launchSweep("sweep_hv", 1, 1, false);
-            launchVia(false);
+            launchVia("via", false);
         }
         return;
     }
 
     std::vector<StepStat> steps;
-    const int firstV = grid_.vertical(1) ? 1 : 2, firstH = 3 - firstV;
     // the reset only raises dist, so it has nothing to count
     steps.push_back(traceStep('R', 0, [&] { launchReset(); }));
-    steps.push_back(traceStep('Z', 0, [&] { launchVia(true); }));
-    for (int round = 0; round < count; ++round) {
-        steps.push_back(traceStep('H', round, [&] { launchSweep("sweep_h", firstH, 2, true); }));
-        steps.push_back(traceStep('V', round, [&] { launchSweep("sweep_v", firstV, 2, true); }));
-        steps.push_back(traceStep('Z', round, [&] { launchVia(true); }));
-    }
+    steps.push_back(traceStep('Z', 0, [&] { launchVia("via", true); }));
+    for (int round = 0; round < count; ++round) traceRound(round, steps);
     if (stats) *stats = std::move(steps);
+}
+
+// Reading back a count per round is part of the algorithm here, so timed mode does it as
+// well. There the counting sweeps are launched under the name "converge", two per round.
+void Engine::runUntilConverged(std::vector<StepStat>* stats) {
+    runSchedule(stats, 0);  // the reset and the first via step
+    if (config_.trace) {
+        std::vector<StepStat> unused;
+        std::vector<StepStat>& steps = stats ? *stats : unused;
+        for (int round = 0; round < MAX_ROUNDS && traceRound(round, steps) > 0; ++round) {}
+        return;
+    }
+    std::vector<int64_t> counts;
+    for (int round = 0; round < MAX_ROUNDS; ++round) {
+        stepCounts_.zero();
+        launchSweep("converge", 1, 1, true);
+        launchVia("converge", true);
+        stepCounts_.download(counts);
+        if (counts[0] == 0) return;
+    }
 }
 
 void Engine::downloadDist(std::vector<int32_t>& dist, std::vector<int32_t>& prev) const {
     dist_.download(dist);
     prev_.download(prev);
+}
+
+void Engine::beginBatch(const std::vector<const RerouteTask*>& tasks) {
+    std::vector<Box> eboxes;
+    std::vector<cell_t> sources, cells;
+    std::vector<int32_t> netTerm{0}, termCell{0}, attached;
+    std::vector<int> termsLeft;
+    for (const RerouteTask* task : tasks) {
+        const auto reject = [&](const char* why) {
+            throw std::invalid_argument("the task of net " + std::to_string(task->net) + why);
+        };
+        if (task->terms.empty()) reject(" has no terminal");
+        if (task->exclusive && tasks.size() > 1) reject(" is exclusive but not alone in its batch");
+        const Box& b = task->ebox;
+        for (const Terminal& term : task->terms) {
+            for (cell_t c : term.cells) {
+                int l = 0, x = -1, y = -1;
+                if (c >= 0 && c < grid_.cells()) grid_.xyz(c, l, x, y);
+                if (x < b.lx || x > b.ux || y < b.ly || y > b.uy)
+                    reject(" has a terminal outside its ebox");
+            }
+            cells.insert(cells.end(), term.cells.begin(), term.cells.end());
+            termCell.push_back(static_cast<int32_t>(cells.size()));
+            attached.push_back(&term == &task->terms.front());
+        }
+        eboxes.push_back(b);
+        const std::vector<cell_t>& first = task->terms.front().cells;
+        sources.insert(sources.end(), first.begin(), first.end());
+        netTerm.push_back(static_cast<int32_t>(attached.size()));
+        termsLeft.push_back(static_cast<int>(task->terms.size()) - 1);
+    }
+
+    setOwners(eboxes);
+    setSources(sources);
+    batchNets_ = static_cast<int>(tasks.size());
+    batchTerms_ = static_cast<int>(attached.size());
+    batchExclusive_ = !tasks.empty() && tasks.front()->exclusive;
+    termsLeft_ = std::move(termsLeft);
+    unfinishedNets_ = 0;
+    for (int i = 0; i < batchNets_; ++i) {
+        unfinishedNets_ += termsLeft_[i] > 0;
+        if (termsLeft_[i] == 0) setFinished(i, true);
+    }
+
+    std::vector<int32_t> packed;
+    packed.reserve(netTerm.size() + termCell.size() + attached.size() + cells.size());
+    for (const std::vector<int32_t>* part : {&netTerm, &termCell, &attached, &cells})
+        packed.insert(packed.end(), part->begin(), part->end());
+    uploadGrowing(batch_, counters_, packed);
+    if (picks_.size() < 2 * tasks.size()) picks_ = DevBuf<int32_t>(counters_, 3 * tasks.size());
+}
+
+std::vector<AttachOutcome> Engine::attachStep(std::vector<StepStat>* stats) {
+    if (batchDone()) throw std::logic_error("the batch has no net left to attach");
+    if (batchExclusive_)
+        runUntilConverged(stats);
+    else
+        runSchedule(stats);
+
+    launchSelect();
+    for (;;) {
+        const std::size_t size = static_cast<std::size_t>(batchNets_) * (2 + pathSlot_);
+        if (attached_.size() < size) attached_ = PinnedBuf<int32_t>(size + size / 2);
+        launchBacktrace();
+        SGR_CUDA(cudaDeviceSynchronize());
+        const int32_t* lengths = attached_.get() + batchNets_;
+        const int longest = *std::max_element(lengths, lengths + batchNets_);
+        if (longest <= pathSlot_) break;
+        // the walk does not depend on what it has marked, so it can be repeated
+        while (pathSlot_ < longest) pathSlot_ *= 2;
+    }
+
+    const int32_t *terms = attached_.get(), *lengths = terms + batchNets_;
+    const cell_t* paths = lengths + batchNets_;
+    std::vector<AttachOutcome> outcomes;
+    outcomes.reserve(unfinishedNets_);
+    for (int i = 0; i < batchNets_; ++i) {
+        if (termsLeft_[i] == 0) continue;
+        if (terms[i] >= 0 && lengths[i] == 0)
+            throw std::logic_error("a backtrace on the GPU does not reach a source");
+        const bool stalled = terms[i] < 0;
+        termsLeft_[i] = stalled ? 0 : termsLeft_[i] - 1;
+        const bool left = termsLeft_[i] == 0;
+        unfinishedNets_ -= left;
+        const cell_t* path = paths + static_cast<std::size_t>(i) * pathSlot_;
+        outcomes.push_back({i, terms[i], {path, path + lengths[i]}, left && !stalled, stalled});
+    }
+    return outcomes;
 }
 
 void Engine::sampleMemory() { peakUsed_ = std::max(peakUsed_, usedDeviceBytes()); }

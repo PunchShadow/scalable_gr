@@ -1,5 +1,6 @@
 // scalable-gr <subcommand> [options]
-// Exit codes: 0 done, 2 usage or unreadable / inconsistent input.
+// Exit codes: 0 done, 2 usage, input or output error; of `route` also 3 when nets are
+// left unconnected and 4 when its self-check fails.
 
 #include <cstdio>
 #include <exception>
@@ -18,6 +19,11 @@ constexpr Command COMMANDS[] = {
     {"check", "--snapshot S [--solution SOL] [--out J.json]", sgr::runCheck},
     {"cost-dump", "--snapshot S --ripup net --iter I [--rrr-iters R] [--gpu G] --out F",
      sgr::runCostDump},
+    {"route",
+     "--snapshot S --out DIR [--ripup net|edge] [--boundary pad=K|anbe] [--rrr-iters 1]\n"
+     "      [--rounds 5] [--mode timed|trace] [--gpu 0] [--run-id ID] [--variant NAME]\n"
+     "      [--anbe-params F] [--dump-batch RR:B,...]",
+     sgr::runRoute},
 };
 
 void printUsage() {
