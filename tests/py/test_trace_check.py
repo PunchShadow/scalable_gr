@@ -70,6 +70,14 @@ def test_check_batches(tmp_path):
     assert HEADER.split(",") == trace_check.STEP_COLUMNS and len(trace_check.STEP_COLUMNS) == 23
     assert trace_check.check_batches(write(tmp_path, BATCH_HEADER, BATCH_ROW)) == []
     assert trace_check.check_batches(write(tmp_path, BATCH_HEADER.replace("sweep_us,wait_us", "wait_us,sweep_us")))
+    more = ",dram_read_dense_B,dram_write_dense_B"
+    assert trace_check.check_batches(write(tmp_path, BATCH_HEADER + more, BATCH_ROW + ",5,6")) == []
+    wrong = [BATCH_HEADER.replace("valid,status", "status,valid") + more,
+             BATCH_HEADER.replace("dram_read_B", "dram_read") + more,
+             BATCH_HEADER.replace(",status", more + ",status")]
+    for header in wrong:
+        assert "line 1" in trace_check.check_batches(write(tmp_path, header, BATCH_ROW + ",5,6"))[0]
+    assert "fields" in trace_check.check_batches(write(tmp_path, BATCH_HEADER + more, BATCH_ROW))[0]
     assert "fields" in trace_check.check_batches(write(tmp_path, BATCH_HEADER, BATCH_ROW + ",1"))[0]
 
 

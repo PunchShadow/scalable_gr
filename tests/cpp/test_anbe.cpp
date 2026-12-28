@@ -443,11 +443,14 @@ TEST_CASE("ANBE parameters are read from a file") {
 
 TEST_CASE("bad ANBE parameters are errors that name the file and the key") {
     for (const auto& [text, key] : std::vector<std::pair<std::string, std::string>>{
-             {"kapa=8", "kapa"},          {"kappa=8.5", "kappa"},     {"kappa=", "kappa"},
-             {"kappa=-1", "kappa"},       {"kappa=1025", "kappa"},       {"pctl=high", "pctl"},      {"pctl=0", "pctl"},
-             {"pctl=1.01", "pctl"},       {"theta=0.9,0.95", "theta"}, {"theta=0.9,0.95,2", "theta"},
-             {"fTopo=1,1,1,1", "fTopo"},  {"rhoStar=0", "rhoStar"},   {"rhoStar=nan", "rhoStar"},
-             {"layerWeight=1,,1", "layerWeight"}, {"sideStrip", "sideStrip"}, {"usableMin=inf", "usableMin"}}) {
+             {"kapa=8", "kapa"},         {"kappa=8.5", "kappa"},
+             {"kappa=", "kappa"},        {"kappa=-1", "kappa"},
+             {"kappa=1025", "kappa"},    {"pctl=high", "pctl"},
+             {"pctl=0", "pctl"},         {"pctl=1.01", "pctl"},
+             {"theta=0.9,0.95", "theta"}, {"theta=0.9,0.95,2", "theta"},
+             {"fTopo=1,1,1,1", "fTopo"}, {"rhoStar=0", "rhoStar"},
+             {"rhoStar=nan", "rhoStar"}, {"layerWeight=1,,1", "layerWeight"},
+             {"sideStrip", "sideStrip"}, {"usableMin=inf", "usableMin"}}) {
         INFO(text);
         const ParamFile file(text);
         REQUIRE_THROWS_WITH(loadAnbeParams(file.path),

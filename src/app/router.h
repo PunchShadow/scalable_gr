@@ -13,6 +13,7 @@
 #include "core/state.h"
 #include "stages/anbe.h"
 #include "stages/ripup.h"
+#include "trace/traffic.h"
 
 namespace sgr {
 
@@ -59,7 +60,10 @@ struct RouterSummary {
     // the mean over consecutive batches of the share of wire edges whose cost differs between
     // them, which needs two batches.
     std::optional<double> cost_us, cost_changed_frac;
-    std::string traffic_model;  // JSON, see trafficModelJson
+    std::string traffic_model;  // JSON, see TrafficModel::json
+    // Estimated traffic of all batches, see trace/traffic.h; the touched one in trace mode only.
+    std::optional<TrafficByKind> dram_by_kind;
+    Traffic dram_dense;
     std::map<std::string, uint64_t> launches;
     uint64_t launches_total = 0;
     uint64_t peak_gpu_bytes = 0;    // of the device, measured as for GAMER

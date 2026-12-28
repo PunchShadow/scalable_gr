@@ -9,6 +9,7 @@ from sgr import snapio, synth, trace_check
 
 STEP_EXTENSION = ["net", "A_bbox", "D_in_bbox", "D_out_bbox", "ties", "via_edges_checked",
                   "batch_unfinished"]
+BATCH_EXTENSION = ["dram_read_dense_B", "dram_write_dense_B"]
 NET_COLUMNS = ("run_id,design,rr,batch,net,lx,ly,ux,uy,elx,ely,eux,euy,terms,attachments,"
                "finish_attach,retries,stalled").split(",")
 SWEEPS = ["H", "V", "via"]
@@ -38,7 +39,8 @@ def test_trace_mode_on_s1(tmp_path):
     assert not (tmp_path / "d/steps.csv").exists()
 
     assert list(steps.columns) == trace_check.STEP_COLUMNS + STEP_EXTENSION
-    assert list(batches.columns) == trace_check.BATCH_COLUMNS and list(nets.columns) == NET_COLUMNS
+    assert list(batches.columns) == trace_check.BATCH_COLUMNS + BATCH_EXTENSION
+    assert list(nets.columns) == NET_COLUMNS
     for table in (steps, batches):
         assert set(table.run_id) == {"r1"} and set(table.trace_id) == {"S1.synth.full"}
     sw = steps[steps.axis.isin(SWEEPS)]
@@ -51,7 +53,7 @@ def test_trace_mode_on_s1(tmp_path):
     assert one["round"].isna().iloc[-1]
     others = steps[~steps.axis.isin(SWEEPS)]
     assert others[["V", "A", "L", "X", "D"]].isna().all().all() and (steps.step_us > 0).all()
-    assert (sw.L == sw.V).all() and (sw.X == sw.V).all() and sw.D.sum() > 0
+    assert (sw.L == sw.V).all() and sw.D.sum() > 0
 
     snap = snapio.read_snapshot(s1)
     assert [rebuilt_A(row, nets, snap) for row in sw.itertuples()] == list(sw.A)
@@ -81,9 +83,11 @@ def test_timed_mode_writes_batches_and_nets(tmp_path):
     assert timed.sweep_us.isna().all() and timed.trace_commit_us.isna().all()
     assert (timed.list_us > 0).all() and (timed.wall_us > timed.list_us).all()
     # the modes launch the same work
-    same = ["rr", "batch", "dram_read_B", "dram_write_B", "attachments", "nets", "valid", "status"]
+    same = ["rr", "batch", *BATCH_EXTENSION, "attachments", "nets", "valid", "status"]
     assert timed[same].equals(trace[same])
-    assert (timed.dram_read_B > timed.dram_write_B).all() and (timed.dram_write_B > 0).all()
+    assert (timed.dram_write_dense_B > 0).all()
+    touched = ["dram_read_B", "dram_write_B"]
+    assert timed[touched].isna().all().all() and (trace[touched] > 0).all().all()
 
 
 def test_stalled_nets(tmp_path):
@@ -121,15 +125,64 @@ def test_iterations_number_their_batches(tmp_path):
     assert list(steps.cost_version.drop_duplicates()) == list(range(len(batches)))
 
 
-def test_traffic_model_explains_the_estimate(tmp_path):
-    out = run_route(s1_snap(tmp_path), tmp_path / "o", mode="timed")
-    model, launches = out["summary"]["traffic_model"], out["summary"]["launches"]
-    batches = pd.read_csv(tmp_path / "o/batches.csv")
-    assert model["basis"] and set(launches) <= set(model["kinds"])
-    for column, access in (("dram_read_B", "read_B"), ("dram_write_B", "write_B")):
-        total = sum(count * sum(model["kinds"][kind][access].values()) / model["kinds"][kind]["launches"]
-                    for kind, count in launches.items())
-        assert batches[column].sum() == total
+TRAFFIC = ["dram_read_B", "dram_write_B", "dram_read_dense_B", "dram_write_dense_B"]
+KINDS = {"reset": "reset", "via": "via", "H": "sweep_h", "V": "sweep_v"}
+
+
+def touched_bytes(model, kind, access, **quantities):
+    """Bytes of one launch from the published table and the quantities of a step."""
+    cells = {**model["extents"], **quantities}
+    return sum(use["bytes"] * cells[use["per"]] for use in model["touched"][kind][access])
+
+
+@pytest.mark.parametrize("rounds", [5, 1])  # one round leaves stalled nets and an exclusive batch
+def test_touched_traffic_follows_from_the_rows(tmp_path, rounds):
+    path = s1_snap(tmp_path)
+    summary = run_route(path, tmp_path / "o", mode="trace", rounds=rounds)["summary"]
+    steps, batches, nets = read(tmp_path / "o")
+    model, layers = summary["traffic_model"], snapio.read_snapshot(path)["L"]
+    nets["area"] = (nets.eux - nets.elx + 1) * (nets.euy - nets.ely + 1)
+    by_kind = {}
+    for batch in batches.itertuples():
+        area = nets[nets.batch == batch.batch].area.sum()  # finished nets keep their boxes
+        rows = steps[steps.batch == batch.batch]
+        for access, written in (("read", batch.dram_read_B), ("write", batch.dram_write_B)):
+            total = 0
+            for kind in ("cost_wire", "cost_via", "cost_prefix", "init_dist"):
+                total += touched_bytes(model, kind, access)
+            for row in rows[rows.axis != "commit"].itertuples():
+                if row.axis == "reset":
+                    active = rows[(rows.attach == row.attach) & (rows.axis == "via")].A.iloc[0]
+                    values = dict(owned=layers * area, A=active)
+                else:
+                    owned = area * {"H": 2, "V": 2, "via": layers}[row.axis]
+                    values = dict(X=row.X, owned=owned, D=row.D)
+                count = touched_bytes(model, KINDS[row.axis], access, **values)
+                by_kind[KINDS[row.axis], access] = by_kind.get((KINDS[row.axis], access), 0) + count
+                total += count
+            assert total == written
+    for (kind, access), count in by_kind.items():
+        assert sum(summary["dram_by_kind"][kind][access + "_B"].values()) == count
+    assert (batches.dram_read_B <= batches.dram_read_dense_B).all()
+    assert (batches.dram_write_B <= batches.dram_write_dense_B).all()
+    assert [summary[name] for name in TRAFFIC] == [batches[name].sum() for name in TRAFFIC]
+
+    via, sweeps = (steps[steps.axis.isin(axes)] for axes in (["via"], ["H", "V"]))
+    assert (via.X == via.V / layers).all() and (sweeps.X == sweeps.V).all()
+
+
+def test_dense_traffic_follows_from_the_launches(tmp_path):
+    summary = run_route(s1_snap(tmp_path), tmp_path / "o", mode="timed", rounds=1)["summary"]
+    model, launches = summary["traffic_model"], summary["launches"]
+    assert model["basis"] and "converge" in launches and set(launches) <= set(model["dense"])
+    for access in ("read", "write"):
+        total = 0
+        for kind, count in launches.items():
+            entry = model["dense"][kind]
+            total += count * sum(use["bytes"] * model["extents"][use["per"]]
+                                 for use in entry[access]) / entry["launches"]
+        assert summary[f"dram_{access}_dense_B"] == total
+    assert summary["dram_read_B"] is summary["dram_write_B"] is summary["dram_by_kind"] is None
 
 
 def test_empty_run_writes_headers_only(tmp_path):

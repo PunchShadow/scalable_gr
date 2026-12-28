@@ -16,6 +16,7 @@ SUMMARY_KEYS = {
     "launches", "launches_total", "peak_gpu_bytes", "peak_alloc_bytes", "snapshot_hash", "ripup",
     "boundary", "mode", "gpu", "run_id", "batch_cap", "batch_order",
     "anbe_params", "ebox_growth", "cost_us", "cost_changed_frac", "traffic_model",
+    "dram_read_B", "dram_write_B", "dram_read_dense_B", "dram_write_dense_B", "dram_by_kind",
 }
 
 

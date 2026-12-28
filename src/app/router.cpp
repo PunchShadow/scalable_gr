@@ -87,7 +87,10 @@ public:
     // `trace` may be null.
     Router(State& state, const RouterOptions& options, Engine& engine, TraceWriter* trace,
            RouterSummary& summary)
-        : state_(state), options_(options), engine_(engine), trace_(trace), sum_(summary) {}
+        : state_(state), options_(options), engine_(engine), trace_(trace), sum_(summary),
+          traffic_(state.snap.grid, usableEdges(state.snap)) {
+        sum_.traffic_model = traffic_.json();
+    }
 
     void iterate(int iter) {
         const Grid& g = state_.snap.grid;
@@ -213,18 +216,22 @@ private:
 
         std::vector<cell_t> wireCells, viaCells;  // whose demand changes
         std::vector<StepStat> stats;
+        TrafficByKind touched;
         std::vector<Progress> progress(tasks.size());
         for (int step = 0; !engine_.batchDone(); ++step) {
             const std::vector<AttachOutcome> outcomes =
                 engineCall([&] { return engine_.attachStep(tracing ? &stats : nullptr); });
-            if (tracing && trace_) {
+            if (tracing) {
                 // those that no earlier step has finished
                 std::vector<const RerouteTask*> unfinished;
                 for (std::size_t i = 0; i < batch.size(); ++i)
                     if (!progress[i].stalled &&
                         progress[i].attachments + 1 < static_cast<int>(batch[i]->terms.size()))
                         unfinished.push_back(batch[i]);
-                for (const StepStat& stat : stats) trace_->step(id, step, stat, g, unfinished);
+                for (const StepStat& stat : stats) {
+                    traffic_.addStep(touched, stat, batch, unfinished);
+                    if (trace_) trace_->step(id, step, stat, g, unfinished);
+                }
             }
             for (const AttachOutcome& outcome : outcomes) {
                 Progress& net = progress[outcome.task];
@@ -253,7 +260,14 @@ private:
         result.peakAllocBytes = engine_.peakGpuBytes();
         std::map<std::string, uint64_t> launches = engine_.counters().launches;
         for (const auto& [kind, count] : launchesBefore) launches[kind] -= count;
-        result.traffic = trafficOf(g, launches);
+        result.dense = totalOf(traffic_.dense(launches));
+        sum_.dram_dense.readBytes += result.dense.readBytes;
+        sum_.dram_dense.writeBytes += result.dense.writeBytes;
+        if (tracing) {
+            traffic_.addLaunches(touched, launches);
+            result.touched = totalOf(touched);
+            add(*sum_.dram_by_kind, touched);
+        }
         if (trace_)
             for (std::size_t i = 0; i < batch.size(); ++i)
                 trace_->net(id, *batch[i], progress[i].attachments, progress[i].lastStep,
@@ -295,6 +309,7 @@ private:
     Engine& engine_;
     TraceWriter* trace_;
     RouterSummary& sum_;
+    TrafficModel traffic_;
     int64_t boxArea_ = 0, eboxArea_ = 0;  // over all tasks so far
     double changedShares_ = 0;  // over the pairs of consecutive batches
     int64_t costPairs_ = 0;
@@ -394,8 +409,10 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
                            snap.design, options.variant, "RTX4090"};
         trace.emplace(options.outDir, info, config.trace);
     }
-    if (config.trace) sum.cost_us = 0;
-    sum.traffic_model = trafficModelJson(snap.grid);
+    if (config.trace) {
+        sum.cost_us = 0;
+        sum.dram_by_kind.emplace();
+    }
 
     Router router(state, options, engine, trace ? &*trace : nullptr, sum);
     for (int iter = 1; iter <= options.rrrIters; ++iter) {
@@ -464,6 +481,12 @@ std::string toJson(const RouterSummary& s) {
         launches += (launches.empty() ? "" : ", ") + quoted(name) + ": " + std::to_string(count);
     add("launches", "{" + launches + "}");
     number("launches_total", s.launches_total);
+    const Traffic touched = totalOf(s.dram_by_kind.value_or(TrafficByKind{}));
+    add("dram_read_B", s.dram_by_kind ? std::to_string(touched.readBytes) : "null");
+    add("dram_write_B", s.dram_by_kind ? std::to_string(touched.writeBytes) : "null");
+    number("dram_read_dense_B", s.dram_dense.readBytes);
+    number("dram_write_dense_B", s.dram_dense.writeBytes);
+    add("dram_by_kind", s.dram_by_kind ? trafficJson(*s.dram_by_kind) : "null");
     add("traffic_model", s.traffic_model);
     number("peak_gpu_bytes", s.peak_gpu_bytes);
     number("peak_alloc_bytes", s.peak_alloc_bytes);

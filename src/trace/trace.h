@@ -7,16 +7,26 @@
 //   batches.csv  a row per batch
 //   nets.csv     a row per net and batch
 // Section 1 of the document defines V, A, L, X and D.
+//
+// How to read the times:
+//   step_us      in trace mode times the counting variants of the kernels, with H and V as
+//                separate launches and a sync around each. It is above the cost in timed mode:
+//                use it for shares within a run, not as absolute time.
+//   list_us      in timed mode includes waiting for the asynchronous cost kernels: read the
+//                scheduling cost from the trace run.
+//   wall_us      ends after the asynchronous demand launch of the batch and excludes the
+//                connectivity check of Router::collectRetries.
 
 #include <cstdint>
 #include <fstream>
-#include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/grid.h"
 #include "gpu/engine.h"
 #include "stages/ripup.h"
+#include "trace/traffic.h"
 
 namespace sgr {
 
@@ -34,22 +44,14 @@ struct AxisDims {
     int64_t V, layers;
 };
 AxisDims axisDims(const Grid& g, char axis);
+// X, the positions where the kernel executes an owner check: every cell of every layer for H and
+// V, but one per (x, y) stack for vias, V / L.
+int64_t ownerChecks(const Grid& g, char axis);
 // A: the cells of the unfinished nets' eboxes on the layers of the axis. The boxes of a batch
 // are disjoint, so the sum is the size of the union.
 int64_t activeArea(const Grid& g, const std::vector<const RerouteTask*>& unfinished, char axis);
 // Runs of cells with the same owner along the axis: rows of the eboxes, or via stacks.
 int64_t ownerRuns(const Grid& g, const std::vector<const RerouteTask*>& unfinished, char axis);
-
-// Estimated bytes that kernels read from and write to device memory.
-struct Traffic {
-    int64_t readBytes = 0, writeBytes = 0;
-};
-// Sums the table in trace.cpp over launches by kind, as in Counters::launches. Throws
-// std::logic_error for a kind that is not in the table.
-Traffic trafficOf(const Grid& g, const std::map<std::string, uint64_t>& launches);
-// The table for this grid as JSON: {"basis": text, "kinds": {kind: {"launches": n,
-// "read_B": {array: bytes}, "write_B": {array: bytes}}}}, bytes being those of n launches.
-std::string trafficModelJson(const Grid& g);
 
 struct BatchId {
     int rr;     // iteration, from 1
@@ -59,7 +61,8 @@ struct BatchId {
 
 struct BatchStats {
     double listUs = 0, wallUs = 0;
-    Traffic traffic;
+    std::optional<Traffic> touched;  // needs D, so only in trace mode
+    Traffic dense;
     uint64_t peakAllocBytes = 0;
     int64_t attachments = 0, nets = 0;
     int64_t requeued = 0, failed = 0;  // nets that the batch leaves unconnected
