@@ -1,5 +1,6 @@
 """The report generator, on made-up runs and texts."""
 import builtins
+import csv
 import io
 import json
 import pathlib
@@ -8,7 +9,7 @@ import re
 import pytest
 
 from helpers import make_fixture_runs
-from sgr import collect, report, report_metrics, run_matrix
+from sgr import collect, report, report_metrics, report_tables, run_matrix
 
 ALL = ["gamer", "ss", "ss_sr", "ss_anbe", "full"]
 BENCH = """# Sweep
@@ -156,7 +157,8 @@ def test_holdout_is_only_in_the_comparison(tmp_path, inputs, monkeypatch):
     monkeypatch.setattr(pathlib.Path, "open", spy)
     md = report.build(tag, **inputs)
     assert str(tag / "ispd18_test5/weak/full/trace_1/metrics.json") in opened  # the spy works
-    assert not [path for path in opened if f"/{holdout}/" in path and "metrics.json" in path]
+    assert not [path for path in opened if f"/{holdout}/" in path
+                and not path.endswith("/status.json")]
     assert rows(chapter(md, 2), holdout, "full")
     for number in (3, 4, 5, 6):
         assert holdout not in chapter(md, number)
@@ -233,7 +235,7 @@ def test_settings_come_from_the_files(tmp_path, inputs):
                                                           "1.00", "11"]
     assert "`ispd19_test9` 260" in text
     assert "最大 `max_route_len_per_pin` 是 43" in text  # of the GAMER runs, above the 11
-    assert f"缺：{inputs['weak_gate']}（沒有 `nearl` 模式" in text
+    assert "`blind`：iteration 0" in text and "nearl" not in text  # only the modes of the file
 
 
 def test_order_of_the_batches(tmp_path, inputs):
@@ -249,17 +251,95 @@ def test_order_of_the_batches(tmp_path, inputs):
     found = [row for row in rows(text, "ispd18_test5", "ss_sr") if str(forward) in row]
     assert found[0][2:6] == ["7", "11", "1,900", "1,950"]
     assert rows(text, "ispd18_test5", "SS，reverse")
-    assert f"缺：{inputs['runs_dir'] / 'diag/ispd18_test5.gamer'}" in text
+    assert "scalable-gr 各 run 都是 `rounds = 5`" in text
+
+
+def edit_comparison(tag, design, router, **values):
+    """Change columns of one row of the comparison.csv of `tag`."""
+    path = tag / "comparison.csv"
+    with open(path, newline="") as f:
+        table = list(csv.DictReader(f))
+    for row in table:
+        if (row["design"], row["router"]) == (design, router):
+            row.update(values)
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, list(table[0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(table)
+
+
+def fail_combination(tag, design, router):
+    """The row that collect writes when no timed run is ok."""
+    keep = ("design", "init", "router")
+    edit_comparison(tag, design, router, **{name: "" for name in collect.COLUMNS
+                                            if name not in keep})
+    edit_comparison(tag, design, router, n_timed=0, nondeterministic=0)
+
+
+def test_no_statement_on_disconnected_nets_without_weak_rows(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer", "full"], init="z")
+    text = subsection(chapter(report.build(tag, **inputs), 2), "品質")
+    assert "未連通的 net" not in text
+    for name in ("gamer", "scalable-gr"):
+        assert f"缺：{tag / 'comparison.csv'}（{name} 沒有 `weak` 的 disconnected_nets）" in text
+
+
+def test_a_failed_combination_is_not_counted_as_connected(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5", "ispd19_test9"], ["gamer", "full"])
+    fail_combination(tag, "ispd19_test9", "gamer")
+    text = subsection(chapter(report.build(tag, **inputs), 2), "品質")
+    assert "gamer：有值的 1 個組合都沒有留下未連通的 net。沒有值：ispd19_test9。" in text
+    assert "scalable-gr：有值的 2 個組合都沒有留下未連通的 net。" in text
+
+
+def test_a_failed_combination_is_left_out_of_the_geometric_mean(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5", "ispd19_test9"], ["gamer", "ss", "full"])
+    fail_combination(tag, "ispd19_test9", "full")
+    text = subsection(chapter(report.build(tag, **inputs), 2), "幾何平均")
+    assert rows(text, "全部", "full")[0][2:5] == ["1", "2.00×", "0.9000"]
+    assert rows(text, "全部", "ss")[0][2] == "2"
+    assert "未計入 full：ispd19_test9" in text
+    fail_combination(tag, "ispd19_test9", "gamer")
+    md = report.build(tag, **inputs)
+    text = subsection(chapter(md, 2), "幾何平均")
+    assert rows(text, "全部", "ss")[0][2:5] == ["1", "1.71×", "0.9500"]
+    assert "未計入 ss：ispd19_test9" in text
+    # the other tables that divide by the failed run say why they have NA
+    assert "ispd19_test9/weak/gamer" in subsection(chapter(md, 3), "第 3 項")
+
+
+def test_every_na_has_a_real_reason(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ALL)
+    md = report.build(tag, **inputs)
+    assert "GAMER 的 summary.json 不記錄這個值" in subsection(chapter(md, 4), "M15")
+    assert "沒有註明原因" not in md
+
+
+@pytest.mark.parametrize("value, text", [
+    (1.0, "100%"), (0.9986, "99.9%"), (0.9997, "99.97%"), (0.99999, ">99.9%"), (0.997, "99.7%"),
+    (0.0, "0%"), (0.0446, "4.46%")])
+def test_only_an_exact_share_prints_as_all(value, text):
+    assert report_tables.share(value) == text
+
+
+def test_paper_times_are_printed_as_published(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd19_test9"], ["gamer", "ss", "full"])
+    text = subsection(chapter(report.build(tag, **inputs), 2), "論文 Table II 的時間")
+    assert rows(text, "ispd19_test9")[0][1:4] == ["1252.52", "115.72", "90.81"]
+
+
+def test_diagnosis_takes_gamer_from_the_tag(tmp_path, inputs):
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer"])
+    text = subsection(chapter(report.build(tag, **inputs), 2), "批次順序")
+    row = rows(text, "ispd18_test5", "GAMER")[0]
+    assert row[2] == str(tag / "comparison.csv") and "1,000" in row  # score_excl_pin
 
 
 def test_paper_comparison_and_disconnected_nets(tmp_path, inputs):
     tag = make_fixture_runs(tmp_path, ["ispd18_test5"], [*ALL, "ss_pad2"])
-    path = tag / "comparison.csv"
-    lines = [line.split(",") for line in path.read_text().splitlines()]
-    lines[1][lines[0].index("disconnected_nets")] = "5"  # gamer
-    path.write_text("".join(",".join(line) + "\n" for line in lines))
+    edit_comparison(tag, "ispd18_test5", "gamer", disconnected_nets=5)
     text = chapter(report.build(tag, **inputs), 2)
-    assert "gamer 從 `weak` 初始解留下未連通的 net：ispd18_test5 5 條。" in text
+    assert "gamer：有值的 1 個組合中，留下未連通 net 的是 ispd18_test5（5 條）。" in text
     times = rows(subsection(text, "論文 Table II 的時間"), "ispd18_test5")[0]
     # medians 12, 7 and 6 s next to 57.50, 17.64 and 14.72 s
     assert times[1:11] == ["57.50", "17.64", "14.72", "12.00", "7.00", "6.00", "3.26×", "3.91×",

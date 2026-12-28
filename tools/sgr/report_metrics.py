@@ -76,6 +76,8 @@ def lookup(metrics, path):
         else:
             inner = found.get(step)
             reason = found.get(f"{step}_reason") or found.get("rates_reason") or found.get("note")
+        if inner is None and "per_axis" in path:
+            return None, "trace 沒有這個方向的 sweep 列，或比值的分母是 0"
         if inner is None:
             name = ".".join(str(s[1] if isinstance(s, tuple) else s) for s in path)
             return None, reason or f"metrics.json 的 {name} 是 null 或不存在，沒有註明原因"
@@ -191,6 +193,13 @@ def _cost_share(runs, design, router):
         return None, reason
     rr, reason = trace("m06", "rr_s")(runs, design, router)
     return (None, reason) if not rr else (cost / 1e6 / rr, None)
+
+
+def _cost_changed(runs, design, router):
+    found, reason = trace("m15", "cost_changed_frac")(runs, design, router)
+    if found is None and router == "gamer":
+        reason = "GAMER 的 summary.json 不記錄這個值"
+    return found, reason
 
 
 def _per_rr(comparison, name):
@@ -334,7 +343,7 @@ def _m15(src):
         ("P50", t.count, trace("m15", "sweeps_per_version", "p50")),
         ("P90", t.count, trace("m15", "sweeps_per_version", "p90")),
         ("成本與 prefix 重建 / R&R（trace）", share, _cost_share),
-        ("相鄰批次間成本改變的邊", share, trace("m15", "cost_changed_frac"))])
+        ("相鄰批次間成本改變的邊", share, _cost_changed)])
 
 
 def _m18(src):

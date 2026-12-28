@@ -27,6 +27,12 @@ CHAPTERS = ["設定", "比較表", "驗收條件", "開發集指標", "圖", "de
 FIGURES = ["alignment.png", "alpha_gamma_B64.png", "tile_sizes.png"]
 SWEEP_TARGET = 4.0
 
+WEAK_MODES = {
+    "z": "一般的初始解（原生的 Z-shape pattern routing）。",
+    "blind": "iteration 0 的 pattern routing 不計 wire 的壅塞成本。",
+    "nearl_blind": "轉折位置只取接近 L-shape 的候選，再加上 `blind`。",
+}
+
 # design spec, section 9
 ACCEPTANCE = [
     "`ispd18_test1` 與 `ispd19_test3` 上所有變體跑完，spec §6.5 的檢查全過",
@@ -93,8 +99,7 @@ def _weak_section(path):
             if design in DEV]
     notes = [f"門檻是每個設計的比例都不低於 {share(gate['threshold'])}；選定的是 "
              f"`{gate['weak_mode']}`。比例的分母是 GGR 實際繞線的 net 數。"]
-    if "nearl" not in gate["modes"]:
-        notes.append(missing(path, "沒有 `nearl` 模式；它的比例記在設計 spec §12"))
+    notes += [f"`{mode}`：{WEAK_MODES[mode]}" for mode in gate["modes"] if mode in WEAK_MODES]
     return blocks(why, table(["模式", "design", "繞線的 net", "overflow net", "比例", "論文 Table I",
                               "對論文的倍數", "`max_route_len_per_pin`"], rows, notes))
 
@@ -158,7 +163,7 @@ def chapter_2(src):
         f"來源是 `{t.show(data.path)}`。除非另外註明，初始解是 `weak`，品質欄來自同一支 evaluator。",
         "### 品質（weak，對應論文 Table II）", t.comparison_table(data, weak, t.QUALITY),
         "`score` 與 `score_excl_pin`（不計 `vias_in_pin`）並列，主要指標是 `score`。",
-        t.disconnected_sentence(data),
+        t.disconnected_notes(data),
         "### 執行時間（weak，對應論文 Table II）", t.comparison_table(data, weak, t.TIME),
         "### kernel launch 次數（weak，對應論文 Table IV）",
         t.comparison_table(data, weak, t.LAUNCHES),
@@ -173,8 +178,8 @@ def chapter_2(src):
         "### 批次順序的敏感度",
         "實驗採用 `reverse`：這是 GGR 迴圈的方向，論文關於 padding 與 ANBE 的定性結論也是在這個順序下，"
         "才在三個開發集設計上都重現（設計 spec §12）。overflow net 數對順序敏感，因為留下的 overflow "
-        "幾乎都是「剛好滿載的邊再加一個 via」，約 0.06 track。以下各 run 都是 `rounds = 5`，"
-        "不是凍結的輪數。",
+        "幾乎都是「剛好滿載的邊再加一個 via」，約 0.06 track。以下 scalable-gr 各 run 都是 `rounds = 5`，"
+        "不是凍結的輪數；GAMER 沒有這個選項，用的是本 tag 的 `weak` 結果。",
         t.diagnosis_table(data, src.runs_dir), "四個變體在兩種順序下：", t.order_table(src.runs_dir),
         "### 批次大小的敏感度",
         "實驗不設每批上限（論文的設定），GAMER 每批上限是 100。`dev_order` 是 `rounds = 5`，`tune_dev` 是"

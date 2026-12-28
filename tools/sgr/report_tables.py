@@ -89,7 +89,15 @@ def ratio(x, digits=3):
 
 
 def share(x):
-    return "NA" if x is None else f"{100 * x:.3g}%"
+    """A percentage. Only exactly 1 is 100%: a value just below it gets another digit."""
+    if x is None:
+        return "NA"
+    text = f"{100 * x:.3g}"
+    if x < 1 and float(text) == 100:
+        text = f"{100 * x:.4g}"
+        if float(text) == 100:
+            return ">99.9%"
+    return f"{text}%"
 
 
 def divide(a, b):
@@ -147,7 +155,10 @@ class Comparison:
         return self.rows.get((design, init, router))
 
     def gaps(self, keys, columns=()):
-        """What of `keys` and `columns` the file does not have, as lines."""
+        """What of `keys` and `columns` the file does not have, as lines.
+
+        A combination without an ok timed run has a row without values.
+        """
         if not self.columns:
             return [missing(self.path)]
         lost, groups = {}, {}
@@ -159,7 +170,13 @@ class Comparison:
         lines = [missing(self.path, f"沒有 {braces(designs)}/{init}/{braces(routers)} 的列")
                  for (init, routers), designs in groups.items()]
         absent = [name for name in columns if name not in self.columns]
-        return lines + ([missing(self.path, f"沒有欄位 {'、'.join(absent)}")] if absent else [])
+        if absent:
+            lines.append(missing(self.path, f"沒有欄位 {'、'.join(absent)}"))
+        untimed = ["/".join(key) for key in dict.fromkeys(keys)
+                   if key in self.rows and not num(self.rows[key], "n_timed")]
+        if untimed:
+            lines.append(f"NA：{'、'.join(untimed)} 沒有成功的 timed run（n_timed = 0）")
+        return lines
 
 
 def braces(names):
@@ -195,7 +212,8 @@ def rr_cell(row):
     median, low, high = rr_median(row), num(row, "rr_s_min"), num(row, "rr_s_max")
     if median is None:
         return "NA"
-    spread = "" if low is None or high is None or num(row, "n_timed") == 1 else f" [{seconds(low)}–{seconds(high)}]"
+    single = low is None or high is None or num(row, "n_timed") == 1
+    spread = "" if single else f" [{seconds(low)}–{seconds(high)}]"
     return seconds(median) + spread + few(row)
 
 
@@ -237,20 +255,16 @@ SUMMARY = ["ovfl_nets", "disconnected_nets", "score", "score_excl_pin", "vias_in
 
 def comparison_table(comparison, keys, titles):
     """One row per (design, init, router) of `keys` that the file has."""
-    rows, used, untimed = [], [], []
+    rows, used = [], []
     for key in keys:
         row = comparison.get(*key)
         if row is None:
             continue
-        if not num(row, "n_timed"):
-            untimed.append("/".join(key))
         base = comparison.get(*key[:2], "gamer")
         rows.append([key[0], key[2], *(COLUMNS[title][1](row, base) for title in titles)])
         used.append(row)
     names = dict.fromkeys(name for title in titles for name in COLUMNS[title][0])
     notes = comparison.gaps(keys, names)
-    if untimed:
-        notes.append(f"NA：{'、'.join(untimed)} 沒有成功的 timed run（n_timed = 0）")
     if RR_TITLE in titles and any(map(few, used)):
         notes.append(FEW)
     odd = [f"{r['design']}/{r['init']}/{r['router']}（{r['nondeterministic']}）" for r in used
@@ -261,18 +275,24 @@ def comparison_table(comparison, keys, titles):
     return table(["design", "router", *titles], rows, notes)
 
 
-def disconnected_sentence(comparison):
-    """Which designs GAMER leaves with disconnected nets from the weak start, and the others."""
-    counts = {"gamer": [], "scalable-gr": []}
-    for (design, init, router), row in comparison.rows.items():
-        if init == "weak" and num(row, "disconnected_nets"):
-            text = design if router == "gamer" else f"{design} {router}"
-            counts["gamer" if router == "gamer" else "scalable-gr"].append(
-                f"{text} {count(num(row, 'disconnected_nets'))} 條")
-    if not comparison.rows or "disconnected_nets" not in comparison.columns:
-        return ""
-    return "".join(f"{name} 從 `weak` 初始解" + (f"留下未連通的 net：{'、'.join(found)}。" if found else
-                                          "沒有留下未連通的 net。") for name, found in counts.items())
+def disconnected_notes(comparison):
+    """What GAMER and scalable-gr leave disconnected from the weak start, where that is known."""
+    lines = []
+    for name in ("gamer", "scalable-gr"):
+        found = {design if name == "gamer" else f"{design} {router}":
+                 num(row, "disconnected_nets")
+                 for (design, init, router), row in comparison.rows.items()
+                 if init == "weak" and (router == "gamer") == (name == "gamer")}
+        known = {label: value for label, value in found.items() if value is not None}
+        if not known:
+            lines.append(missing(comparison.path, f"{name} 沒有 `weak` 的 disconnected_nets"))
+            continue
+        left = "、".join(f"{label}（{count(value)} 條）" for label, value in known.items() if value)
+        text = f"{name}：有值的 {len(known)} 個組合" + (
+            f"中，留下未連通 net 的是 {left}。" if left else "都沒有留下未連通的 net。")
+        unknown = [label for label in found if label not in known]
+        lines.append(text + (f"沒有值：{'、'.join(unknown)}。" if unknown else ""))
+    return bullets(lines)
 
 
 def matrix_keys(comparison, init, designs, routers):
@@ -283,16 +303,23 @@ def matrix_keys(comparison, init, designs, routers):
 
 
 def geomean_table(comparison, init):
-    """Geometric means over the designs of the ratios against GAMER."""
+    """Geometric means over the designs of the ratios against GAMER.
+
+    A design counts for a router when both have an ok timed run; the others are named.
+    """
     names = ["score", "score_excl_pin", "launches_total", "batches", "max_batch", "peak_gpu_mb"]
     designs = list(dict.fromkeys(d for d, i, _ in comparison.rows if i == init))
-    rows = []
+    rows, excluded = [], {}
     for label, group in (("全部", designs), ("開發集", [d for d in designs if d in DEV]),
                          ("保留集", [d for d in designs if d in HOLDOUT])):
         for router in MAIN[1:]:
-            pairs = [(comparison.get(d, init, router), comparison.get(d, init, "gamer"))
-                     for d in group]
-            pairs = [(row, base) for row, base in pairs if row and base]
+            pairs = []
+            for design in group:
+                pair = [comparison.get(design, init, r) for r in (router, "gamer")]
+                if all(num(row, "n_timed") for row in pair):
+                    pairs.append(pair)
+                elif label == "全部":
+                    excluded.setdefault(router, []).append(design)
             if not pairs:
                 continue
             speed = _geomean([divide(rr_median(base), rr_median(row)) for row, base in pairs])
@@ -306,6 +333,8 @@ def geomean_table(comparison, init):
         if comparison.columns else missing(comparison.path)]
     if any("NA" in row for row in rows):
         notes.append("NA：這一組裡有設計缺少該欄的值，或值是 0。")
+    notes += [f"未計入 {router}：{'、'.join(found)}（該 router 或 gamer 沒有成功的 timed run）"
+              for router, found in excluded.items()]
     if any(MARK in row[3] for row in rows):
         notes.append(FEW)
     return table(["設計", "router", "設計數", SPEEDUP_TITLE, *(f"{n} / gamer" for n in names)],
@@ -330,7 +359,7 @@ def paper_time_table(comparison):
         for found, value, theirs in zip((gamer, ss), per_net, paper):
             if value:
                 found.append(theirs / nets / value)
-        rows.append([design, *map(seconds, paper), *(seconds(t) for t in times),
+        rows.append([design, *(f"{value:.2f}" for value in paper), *(seconds(t) for t in times),
                      *(f"{paper[0] / t:.2f}×" for t in paper[1:]),
                      *(speedup(row, ours[0]) for row in ours[1:]),
                      " / ".join(ratio(1e3 * t / nets) for t in paper[:2]),
@@ -409,9 +438,8 @@ def failed_runs(tag_dir):
 
 # ---- order of the batches and their cap ----------------------------------------------------------
 
-# Runs before run_matrix, which have no status.json, below the directory of all tags. None: that
-# run was never made.
-GAMER_RUNS = {"ispd18_test5": "diag/ispd18_test5.gamer", "ispd19_test9": "diag/ispd19_test9.gamer"}
+# Runs of scalable-gr before run_matrix, which have no status.json, below the directory of all
+# tags. None: that run was never made.
 FORWARD_RUNS = {
     ("ispd18_test5", "ss_sr"): "task13/ispd18_test5.ss_sr",
     ("ispd19_test9", "ss_sr"): "task13/ispd19_test9.ss_sr",
@@ -427,16 +455,7 @@ def loose_run(directory):
     summary, result = (read_json(directory / f"{name}.json") for name in ("summary", "eval"))
     if summary is None or result is None:
         return None
-    row = dict(result, n_timed=1, max_batch=summary.get("max_batch"),
-               launches_total=summary.get("launches_total"),
-               peak_gpu_mb=divide(summary.get("peak_gpu_bytes"), 2**20))
-    if "mr_batches" in summary:  # GAMER
-        row.update(rr_s_mean=sum(summary["iter_sec"][1:]), batches=summary["mr_batches"],
-                   nets_rerouted=summary["mr_nets"])
-    else:
-        row.update(rr_s_mean=summary["rr_s"], batches=summary["batches"],
-                   nets_rerouted=summary["nets_rerouted"])
-    return row
+    return dict(result, n_timed=1, rr_s_mean=summary["rr_s"], batches=summary["batches"])
 
 
 def _setting_rows(entries, titles):
@@ -451,22 +470,17 @@ def diagnosis_table(comparison, runs_dir):
     order = Comparison(runs_dir / "dev_order" / "comparison.csv")
     settings = {"ss": "SS，reverse", "ss_fwd": "SS，forward", "ss_cap100": "SS，reverse，每批上限 100",
                 "ss_pad2": "SS，reverse，pad=2"}
-    entries, notes = [], order.gaps([(d, "weak", r) for d in DEV for r in settings])
+    entries = []
+    notes = comparison.gaps([(d, "weak", "gamer") for d in DEV]) + \
+        order.gaps([(d, "weak", r) for d in DEV for r in settings])
     for design in DEV:
-        path = runs_dir / GAMER_RUNS[design] if design in GAMER_RUNS else None
-        gamer, source = (loose_run(path), path) if path else (
-            comparison.get(design, "weak", "gamer"), comparison.path)
-        if gamer:
-            entries.append(([design, "GAMER", show(source)], gamer))
-        else:
-            notes.append(missing(source, "" if path else f"沒有 {design}/weak/gamer 的列"))
+        if gamer := comparison.get(design, "weak", "gamer"):
+            entries.append(([design, "GAMER", show(comparison.path)], gamer))
         entries += [([design, label, show(order.path)], row) for router, label in settings.items()
                     if (row := order.get(design, "weak", router))]
     titles = ["ovfl_nets", "disconnected_nets", "score", "score_excl_pin", RR_TITLE, "batches",
               "max_batch"]
     rows, more = _setting_rows(entries, titles)
-    if any("NA" in row for row in rows):
-        notes.append("NA：該 run 早於 evaluator 的這一欄（score_excl_pin）。")
     return table(["design", "設定", "來源", *titles], rows, notes + more)
 
 
@@ -488,6 +502,8 @@ def order_table(runs_dir):
                 forward = loose_run(source)
                 if forward is None:
                     notes.append(missing(source))
+                elif forward.get("score_excl_pin") is None:
+                    notes.append(missing(source / "eval.json", "沒有 score_excl_pin"))
             if reverse is None and forward is None:
                 continue
             values = [num(row, name) for name in ("ovfl_nets", "score", "score_excl_pin")

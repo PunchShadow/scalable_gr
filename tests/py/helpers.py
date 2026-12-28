@@ -159,6 +159,9 @@ def _fixture_run(parent, design, router, name, rr, maze):
                     max_route_len_per_pin=43) if gamer else
                dict(L=5, X=12, Y=10, m1dir=0, variant=router, mode=name.split("_")[0], rr_s=rr,
                     maze_s=maze, ripup_s=0.1, boundary_s=0.1, batching_s=0.1))
+    if trace:  # only trace runs time the cost update
+        summary.update(dict(cost_sec=[0.01]) if gamer else
+                       dict(cost_us=1e4, cost_changed_frac=0.001))
     out = pathlib.Path(fake_run(parent, design, steps, batches, nets, summary, name=name))
     if not trace:
         for file in ("steps.csv", "batches.csv", "nets.csv") if gamer else ("steps.csv",):
