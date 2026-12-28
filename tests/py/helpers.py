@@ -53,3 +53,9 @@ def run_route(snapshot, out_dir, **opts):
 def is_stale(target, sources):
     """True when `target` is missing or older than one of `sources`."""
     return not target.exists() or any(s.stat().st_mtime > target.stat().st_mtime for s in sources)
+
+
+def run_replay(dump, *args, gpu=SGR_GPU):
+    """The finished process of `scalable-gr replay` on a batch dump."""
+    command = [str(CHECK_BIN), "replay", "--dump", str(dump), "--gpu", str(gpu), *map(str, args)]
+    return subprocess.run(command, capture_output=True, text=True)

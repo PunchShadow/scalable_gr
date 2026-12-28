@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -94,6 +95,7 @@ public:
     // for them in timed mode, which neither synchronises nor counts, is an error.
     void runSchedule(std::vector<StepStat>* stats = nullptr,
                      std::optional<int> rounds = std::nullopt);
+    void downloadDist(std::vector<int32_t>& dist) const;
     void downloadDist(std::vector<int32_t>& dist, std::vector<int32_t>& prev) const;
 
     // Starts a batch: task i owns its ebox, which holds all its terminals, and its routed
@@ -105,7 +107,10 @@ public:
     // routed set. Outcomes come by ascending task. Synchronises once, except for a rare
     // second time when a path has more cells than any before. The demand is not touched.
     // In trace mode `stats` gets those of the schedule and a commit step.
-    std::vector<AttachOutcome> attachStep(std::vector<StepStat>* stats = nullptr);
+    // `beforeCommit`, if any, is called between the schedule and the attachments, where
+    // downloadDist gives the result of the schedule. What it throws leaves the batch unusable.
+    std::vector<AttachOutcome> attachStep(std::vector<StepStat>* stats = nullptr,
+                                          const std::function<void()>& beforeCommit = nullptr);
     // No net has a terminal left to attach, stalled ones aside.
     bool batchDone() const { return unfinishedNets_ == 0; }
 

@@ -17,7 +17,8 @@
 
 namespace sgr {
 
-// The fields are the command line options of `scalable-gr route`, but for onBatch.
+// The fields are the command line options of `scalable-gr route`, but for onBatch;
+// --dump-batch sets the two dump fields.
 struct RouterOptions {
     std::string ripup = "net";
     std::string boundary = "pad=0";
@@ -30,7 +31,10 @@ struct RouterOptions {
     std::string outDir;  // existing directory for the trace files; none are written if empty
     std::string runId, variant;
     std::string anbeParams;  // file for loadAnbeParams, only with boundary "anbe"; may be empty
+    // Batches to write to outDir as batch_rr<iteration>_b<batch>.dump, see trace/batch_dump.h.
+    // The times of a run that dumps include the dumping.
     std::vector<std::pair<int, int>> dumpBatches;  // (iteration, batch)
+    bool dumpLargest = false;  // the first of those with the most nets in iteration 1
     // Called with each batch before it is routed; for tests.
     std::function<void(const std::vector<const RerouteTask*>&)> onBatch;
 };
@@ -80,7 +84,7 @@ void checkOptions(const RouterOptions& options);
 // the same and that exactly the nets counted as failed are unconnected; throws
 // InternalError if not. Throws std::runtime_error for a bad file of ANBE parameters.
 // Writes batches.csv and nets.csv, and in trace mode steps.csv, to options.outDir; throws
-// std::runtime_error if that fails.
+// std::runtime_error if that fails. Batches to dump that never run are named on stderr.
 RouterSummary runRouter(State& state, const RouterOptions& options);
 
 std::string toJson(const RouterSummary& summary);

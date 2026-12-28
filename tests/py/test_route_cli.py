@@ -138,8 +138,9 @@ def test_route_cli_usage_error(tmp_path):
 
 
 @pytest.mark.parametrize("option, value, message", [
-    ("--dump-batch", "1:0,1:3", "--dump-batch is not available in this build yet"),
     ("--dump-batch", "1", "--dump-batch must be"),
+    ("--dump-batch", "last", "--dump-batch must be"),
+    ("--dump-batch", "first,,1:0", "--dump-batch must be"),
     ("--dump-batch", "1:0,", "--dump-batch must be"),
     ("--ripup", "all", "--ripup must be"),
     ("--boundary", "pad=x", "--boundary must be"),

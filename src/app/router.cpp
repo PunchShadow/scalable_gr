@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 
@@ -18,6 +19,7 @@
 #include "stages/ripup.h"
 #include "stages/rudy.h"
 #include "stages/sr.h"
+#include "trace/batch_dump.h"
 #include "trace/trace.h"
 
 namespace sgr {
@@ -37,10 +39,6 @@ private:
     double& total_;
     Clock::time_point start_ = Clock::now();
 };
-
-[[noreturn]] void notAvailable(const std::string& option) {
-    throw std::invalid_argument(option + " is not available in this build yet");
-}
 
 // K of "pad=K".
 int paddingOf(const std::string& boundary) {
@@ -140,11 +138,22 @@ public:
             }
             const Timer timer(sum_.maze_s);
             std::vector<RerouteTask> retries;
+            const auto largest = std::max_element(  // the first of them
+                batches.begin(), batches.end(),
+                [](const auto& a, const auto& b) { return a.size() < b.size(); });
             for (const std::vector<int>& batch : batches) {
                 std::vector<RerouteTask*> tasks;
                 for (int i : batch) tasks.push_back(&queue[i]);
                 id.costVersion = sum_.batches;
-                BatchStats stats = routeBatch(params, id, tasks);
+                // a batch of retries may still be larger than all before it
+                const bool largestSoFar = options_.dumpLargest && iter == 1 && &batch == &*largest &&
+                                          batch.size() > largest_.tasks.size();
+                const bool chosen = isChosen(id);
+                BatchDump dump;
+                BatchStats stats =
+                    routeBatch(params, id, tasks, chosen || largestSoFar ? &dump : nullptr);
+                if (chosen) save(dump);
+                if (largestSoFar) largest_ = std::move(dump);
                 const std::size_t failedBefore = failed_.size(), retriesBefore = retries.size();
                 collectRetries(tasks, retries);
                 stats.failed = static_cast<int64_t>(failed_.size() - failedBefore);
@@ -156,6 +165,7 @@ public:
                       [](const RerouteTask& a, const RerouteTask& b) { return a.net < b.net; });
             queue = std::move(retries);
         }
+        if (options_.dumpLargest && iter == 1) save(largest_);
     }
 
     // To be called after an iteration.
@@ -180,6 +190,15 @@ public:
         require(unconnected == failed, "nets are neither connected nor failed, or both");
     }
 
+    // To be called after the last iteration.
+    void reportMissingDumps() const {
+        for (const auto& [rr, batch] : options_.dumpBatches)
+            if (!dumped_.count({rr, batch}))
+                std::fprintf(stderr, "scalable-gr: there is no batch %d:%d to dump\n", rr, batch);
+        if (options_.dumpLargest && largest_.tasks.empty())
+            std::fprintf(stderr, "scalable-gr: there is no largest batch to dump\n");
+    }
+
     int64_t failedNets() const { return static_cast<int64_t>(failed_.size()); }
 
 private:
@@ -190,12 +209,39 @@ private:
         bool stalled = false;
     };
 
+    bool isChosen(const BatchId& id) const {
+        const auto& chosen = options_.dumpBatches;
+        return std::find(chosen.begin(), chosen.end(), std::pair(id.rr, id.batch)) != chosen.end();
+    }
+
+    void save(const BatchDump& dump) {
+        const std::string name =
+            "batch_rr" + std::to_string(dump.rr) + "_b" + std::to_string(dump.batch) + ".dump";
+        writeBatchDump(options_.outDir + "/" + name, dump);
+        dumped_.insert({dump.rr, dump.batch});
+    }
+
+    // The batch as it is before its first step.
+    BatchDump dumpOf(const BatchId& id, const std::vector<const RerouteTask*>& batch) const {
+        BatchDump dump;
+        dump.grid = state_.snap.grid;
+        dump.rr = id.rr;
+        dump.batch = id.batch;
+        dump.rounds = options_.rounds;
+        dump.design = state_.snap.design;
+        dump.variant = options_.variant;
+        engine_.downloadCosts(dump.cost, dump.viaCost);
+        for (const RerouteTask* task : batch) dump.tasks.push_back(*task);
+        return dump;
+    }
+
     // All costs of a batch come from the demand at its start. Returns the statistics but for
     // the unconnected nets. wallUs covers the function; in trace mode that includes the
     // tracing. listUs is that of beginBatch, which in timed mode also waits for the cost
-    // kernels, since only trace mode synchronises before and after it.
+    // kernels, since only trace mode synchronises before and after it. Fills `dump` unless null,
+    // which takes downloads and so more time.
     BatchStats routeBatch(const CostParams& params, const BatchId& id,
-                          const std::vector<RerouteTask*>& tasks) {
+                          const std::vector<RerouteTask*>& tasks, BatchDump* dump) {
         const std::vector<const RerouteTask*> batch(tasks.begin(), tasks.end());
         if (options_.onBatch) options_.onBatch(batch);
         const Grid& g = state_.snap.grid;
@@ -211,6 +257,14 @@ private:
             if (tracing) engine_.synchronize();
         }
         engine_.sampleMemory();
+        std::function<void()> hashDist;
+        if (dump) {
+            *dump = dumpOf(id, batch);
+            hashDist = [&engine = engine_, dump, dist = std::vector<int32_t>()]() mutable {
+                engine.downloadDist(dist);
+                dump->distHash.push_back(hashOf(dist));
+            };
+        }
         ++sum_.batches;
         sum_.max_batch = std::max(sum_.max_batch, static_cast<int64_t>(tasks.size()));
 
@@ -220,7 +274,11 @@ private:
         std::vector<Progress> progress(tasks.size());
         for (int step = 0; !engine_.batchDone(); ++step) {
             const std::vector<AttachOutcome> outcomes =
-                engineCall([&] { return engine_.attachStep(tracing ? &stats : nullptr); });
+                engineCall([&] {
+                    return engine_.attachStep(tracing ? &stats : nullptr, hashDist);
+                });
+            if (dump)
+                for (const AttachOutcome& outcome : outcomes) dump->paths.push_back(outcome.path);
             if (tracing) {
                 // those that no earlier step has finished
                 std::vector<const RerouteTask*> unfinished;
@@ -313,6 +371,8 @@ private:
     int64_t boxArea_ = 0, eboxArea_ = 0;  // over all tasks so far
     double changedShares_ = 0;  // over the pairs of consecutive batches
     int64_t costPairs_ = 0;
+    BatchDump largest_;  // of iteration 1 so far, without tasks if none
+    std::set<std::pair<int, int>> dumped_;
     std::vector<int> rerouted_, failed_;  // nets of the last iteration, the former ascending
 };
 
@@ -368,7 +428,8 @@ void checkOptions(const RouterOptions& options) {
     if (options.batchCap < 0) throw std::invalid_argument("--batch-cap must be at least 0");
     if (options.batchOrder != "reverse" && options.batchOrder != "forward")
         throw std::invalid_argument("--batch-order must be reverse or forward");
-    if (!options.dumpBatches.empty()) notAvailable("--dump-batch");
+    if ((options.dumpLargest || !options.dumpBatches.empty()) && options.outDir.empty())
+        throw std::invalid_argument("--dump-batch needs a directory for the files");
 }
 
 RouterSummary runRouter(State& state, const RouterOptions& options) {
@@ -423,6 +484,7 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
         router.selfCheck(iter);
     }
 
+    router.reportMissingDumps();
     sum.failed_nets = router.failedNets();
     sum.ovfl_nets_after = overflowCount(state);
     sum.launches = engine.counters().launches;

@@ -1,6 +1,7 @@
 // scalable-gr route: rip-up and reroute from a snapshot; writes DIR/solution.sol,
-// DIR/summary.json and the trace files of runRouter.
+// DIR/summary.json and the trace files and batch dumps of runRouter.
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
@@ -17,9 +18,8 @@
 namespace sgr {
 namespace {
 
-// "RR:B,RR:B,...", both integers of at least 0.
-std::vector<std::pair<int, int>> batchList(const std::string& text) {
-    std::vector<std::pair<int, int>> batches;
+// A list of RR:B, both integers of at least 0, "first" and "largest".
+void setDumpBatches(RouterOptions& o, const std::string& text) {
     const char *at = text.data(), *end = at + text.size();
     const auto number = [&](int& value) {
         const auto [stop, error] = std::from_chars(at, end, value);
@@ -27,14 +27,26 @@ std::vector<std::pair<int, int>> batchList(const std::string& text) {
         return error == std::errc() && value >= 0;
     };
     const auto skip = [&](char c) { return at != end && *at++ == c; };
+    const auto word = [&](const std::string& name) {
+        const bool found = std::string(at, std::find(at, end, ',')) == name;
+        if (found) at += name.size();
+        return found;
+    };
+    const UsageError error("--dump-batch must be a list of RR:B, first or largest: X,X,...");
     do {
+        if (word("first")) {
+            o.dumpBatches.emplace_back(1, 0);
+            continue;
+        }
+        if (word("largest")) {
+            o.dumpLargest = true;
+            continue;
+        }
         std::pair<int, int> batch;
-        if (!number(batch.first) || !skip(':') || !number(batch.second))
-            throw UsageError("--dump-batch must be a list RR:B,RR:B,...");
-        batches.push_back(batch);
+        if (!number(batch.first) || !skip(':') || !number(batch.second)) throw error;
+        o.dumpBatches.push_back(batch);
     } while (skip(','));
-    if (at != end) throw UsageError("--dump-batch must be a list RR:B,RR:B,...");
-    return batches;
+    if (at != end) throw error;
 }
 
 RouterOptions routerOptions(const Options& given) {
@@ -54,7 +66,7 @@ RouterOptions routerOptions(const Options& given) {
     o.rounds = intOption(given, "--rounds", o.rounds, 1);
     o.batchCap = intOption(given, "--batch-cap", o.batchCap, 0);
     o.gpu = intOption(given, "--gpu", o.gpu, 0);
-    if (given.count("--dump-batch")) o.dumpBatches = batchList(given.at("--dump-batch"));
+    if (given.count("--dump-batch")) setDumpBatches(o, given.at("--dump-batch"));
     try {
         checkOptions(o);
     } catch (const std::invalid_argument& error) {

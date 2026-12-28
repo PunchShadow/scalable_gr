@@ -1,7 +1,8 @@
 // scalable-gr <subcommand> [options]
 // Exit codes: 0 done, 2 usage, input or output error; of `ripup-check` also 1 when the
-// demand does not match the routes; of `route` also 3 when nets are left unconnected and 4
-// for an internal error, such as a failed self-check.
+// demand does not match the routes; of `replay` also 1 when the batch does not give what it
+// should; of `route` also 3 when nets are left unconnected and 4 for an internal error, such
+// as a failed self-check.
 
 #include <cstdio>
 #include <exception>
@@ -20,11 +21,13 @@ constexpr Command COMMANDS[] = {
     {"check", "--snapshot S [--solution SOL] [--out J.json]", sgr::runCheck},
     {"cost-dump", "--snapshot S --ripup net --iter I [--rrr-iters R] [--gpu G] --out F",
      sgr::runCostDump},
+    {"replay", "--dump F [--verify] [--check-cpu] [--repeat K [--out J.json]] [--gpu 0]",
+     sgr::runReplay},
     {"ripup-check", "--snapshot S [--ripup edge|net]", sgr::runRipupCheck},
     {"route",
      "--snapshot S --out DIR [--ripup net|edge] [--boundary pad=K|anbe] [--rrr-iters 1]\n"
      "      [--rounds 5] [--mode timed|trace] [--gpu 0] [--run-id ID] [--variant NAME]\n"
-     "      [--anbe-params F] [--dump-batch RR:B,...]\n"
+     "      [--anbe-params F] [--dump-batch first|largest|RR:B,...]\n"
      "      [--batch-cap 0] [--batch-order reverse|forward]",
      sgr::runRoute},
 };

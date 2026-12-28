@@ -240,6 +240,8 @@ void Engine::runUntilConverged(std::vector<StepStat>* stats) {
     }
 }
 
+void Engine::downloadDist(std::vector<int32_t>& dist) const { dist_.download(dist); }
+
 void Engine::downloadDist(std::vector<int32_t>& dist, std::vector<int32_t>& prev) const {
     dist_.download(dist);
     prev_.download(prev);
@@ -295,12 +297,14 @@ void Engine::beginBatch(const std::vector<const RerouteTask*>& tasks) {
     if (picks_.size() < 2 * tasks.size()) picks_ = DevBuf<int32_t>(counters_, 3 * tasks.size());
 }
 
-std::vector<AttachOutcome> Engine::attachStep(std::vector<StepStat>* stats) {
+std::vector<AttachOutcome> Engine::attachStep(std::vector<StepStat>* stats,
+                                              const std::function<void()>& beforeCommit) {
     if (batchDone()) throw std::logic_error("the batch has no net left to attach");
     if (batchExclusive_)
         runUntilConverged(stats);
     else
         runSchedule(stats);
+    if (beforeCommit) beforeCommit();
 
     const auto commit = [&] {
         launchSelect();

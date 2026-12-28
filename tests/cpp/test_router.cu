@@ -745,7 +745,7 @@ TEST_CASE("router options are checked") {
     fails(o, "--anbe-params needs --boundary anbe");
     o = {};
     o.dumpBatches = {{1, 0}};
-    fails(o, "--dump-batch is not available in this build yet");
+    fails(o, "--dump-batch needs");  // a directory to write to
     o = {};
     o.mode = "fast";
     fails(o, "--mode must be");
