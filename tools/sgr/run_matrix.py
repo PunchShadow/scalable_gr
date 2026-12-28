@@ -22,8 +22,12 @@ gpu_idle_checked and solution_sha256. status is one of
 A run that is not ok does not stop the others; the exit code is then 1.
 
 The sweep rounds, the ANBE parameters and GAMER's route length limit come from frozen.json.
-A route buffer overflow doubles the limit, up to 1040, and keeps it in frozen.json, but
-only while frozen_commit is null.
+A route buffer overflow, in a snapshot run or a GAMER run, repeats the run with twice the
+limit, up to 1040. The limit is a capacity of GAMER, not a tuned setting, so this also holds
+after the freeze. The new value is written as soon as it is doubled: to frozen.json while
+frozen_commit is null, afterwards for the design only, to
+work/runs/TAG/route_len_per_pin.json, where later runs of the design under the tag pick it
+up. status.json of a GAMER run has route_len_per_pin, the limit of its last attempt.
 """
 import argparse
 import collections
@@ -164,7 +168,34 @@ def snapshot_meta(path):
     return _snapshot_meta(path, path.stat().st_mtime_ns)
 
 
-def ensure_snapshot(design, init, gpu, timeout, frozen):
+def _design_limits(tag):
+    """(path, {design: route_len_per_pin}) kept for `tag` once frozen.json is frozen."""
+    path = RUNS / tag / "route_len_per_pin.json"
+    return path, json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+
+def with_route_buffer(design, tag, run):
+    """Call run(route_len_per_pin) with a doubled limit until it no longer says "overflow"."""
+    frozen = load_frozen()
+    length = max(frozen["route_len_per_pin"], _design_limits(tag)[1].get(design, 0))
+    while run(length):
+        if length >= MAX_ROUTE_LEN_PER_PIN:
+            raise RunFailed(f"route buffer overflow at {length} ints per pin", "route_buf_overflow")
+        print(f"route buffer overflow of {design} at {length} ints per pin", flush=True)
+        length = min(2 * length, MAX_ROUTE_LEN_PER_PIN)
+        # write at once, so that a retry that fails does not lose the value
+        frozen = load_frozen()
+        if frozen.get("frozen_commit"):
+            path, limits = _design_limits(tag)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({**limits, design: length}, indent=2) + "\n",
+                            encoding="utf-8")
+        else:
+            frozen["route_len_per_pin"] = length
+            FROZEN.write_text(json.dumps(frozen, indent=2) + "\n", encoding="utf-8")
+
+
+def ensure_snapshot(design, init, gpu, timeout, frozen, tag):
     """work/snap/<design>.<init>.snap, made by a pattern routing run when missing or stale."""
     path = SNAPS / f"{design}.{init}.snap"
     mode = frozen["weak_mode"] if init == "weak" else init
@@ -174,14 +205,16 @@ def ensure_snapshot(design, init, gpu, timeout, frozen):
         partial, summary = path.with_suffix(".partial"), path.with_suffix(".json")
         log = path.with_suffix(".log")
         log.unlink(missing_ok=True)
-        print(f"SNAPSHOT {path}", flush=True)
-        code = execute(snapshot_command(design, init, gpu, partial, summary,
-                                        frozen["route_len_per_pin"]), log, timeout)
-        if code != 0:
-            raise RunFailed(f"snapshot run failed, see {log}", returncode=code)
-        if json.loads(summary.read_text(encoding="utf-8"))["route_buf_overflow"]:
-            raise RunFailed(f"route buffer overflow in the snapshot run, see {log}",
-                            "route_buf_overflow")
+
+        def route(length):
+            print(f"SNAPSHOT {path}", flush=True)
+            code = execute(snapshot_command(design, init, gpu, partial, summary, length),
+                           log, timeout)
+            if code != 0:
+                raise RunFailed(f"snapshot run failed, see {log}", returncode=code)
+            return json.loads(summary.read_text(encoding="utf-8"))["route_buf_overflow"]
+
+        with_route_buffer(design, tag, route)
         # rename only a complete file, so an interrupted run leaves nothing to reuse
         partial.replace(path)
     found = snapshot_meta(path)[0]
@@ -240,6 +273,8 @@ def _attempt(combo, args, frozen, snapshot, record):
     with open(out / "cmd.txt", "a", encoding="utf-8") as f:
         f.write(shlex.join(command) + "\n" + shlex.join(evaluation) + "\n")
 
+    if ROUTERS[combo.router] is None:
+        record["route_len_per_pin"] = frozen["route_len_per_pin"]
     start = time.monotonic()
     try:
         record["returncode"] = execute(command, out / "log.txt", args.timeout)
@@ -266,23 +301,16 @@ def _attempt(combo, args, frozen, snapshot, record):
 def _run(combo, args, record):
     """Make one run, repeating a GAMER run whose routes overflow the route buffer."""
     frozen = load_frozen()
-    snapshot = ensure_snapshot(combo.design, combo.init, args.gpu, args.timeout, frozen)
-    first_length = frozen["route_len_per_pin"]
-    while True:
-        summary = _attempt(combo, args, frozen, snapshot, record)
-        overflow = ROUTERS[combo.router] is None and summary["route_buf_overflow"]
-        length = frozen["route_len_per_pin"]
-        if not overflow or frozen["frozen_commit"] or length >= MAX_ROUTE_LEN_PER_PIN:
-            break
-        frozen["route_len_per_pin"] = min(2 * length, MAX_ROUTE_LEN_PER_PIN)
-        print(f"route buffer overflow at {length} ints per pin; "
-              f"again with {frozen['route_len_per_pin']}", flush=True)
-    if frozen["route_len_per_pin"] != first_length:
-        FROZEN.write_text(json.dumps(frozen, indent=2) + "\n", encoding="utf-8")
-    if overflow:
-        raise RunFailed(f"route buffer overflow at {length} ints per pin"
-                        + (" (frozen.json is frozen)" if frozen["frozen_commit"] else ""),
-                        "route_buf_overflow", 0)
+    snapshot = ensure_snapshot(combo.design, combo.init, args.gpu, args.timeout, frozen, args.tag)
+    if ROUTERS[combo.router] is not None:
+        _attempt(combo, args, frozen, snapshot, record)
+        return
+
+    def route(length):
+        summary = _attempt(combo, args, {**frozen, "route_len_per_pin": length}, snapshot, record)
+        return summary["route_buf_overflow"]
+
+    with_route_buffer(combo.design, args.tag, route)
 
 
 def run_one(combo, args):
@@ -362,7 +390,8 @@ def main(argv=None):
         failed = 0
         for design in designs:
             try:
-                ensure_snapshot(design, args.init, args.gpu, args.timeout, load_frozen())
+                ensure_snapshot(design, args.init, args.gpu, args.timeout, load_frozen(),
+                                args.tag)
             except RunFailed as error:
                 failed += 1
                 print(f"run_matrix: {design}: {error}", file=sys.stderr)

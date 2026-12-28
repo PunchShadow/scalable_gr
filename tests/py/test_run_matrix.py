@@ -8,7 +8,10 @@ import sys
 
 import pytest
 
+from helpers import SGR_GPU
 from sgr import collect, run_matrix, snapio, synth
+
+ENSURE_SNAPSHOT = run_matrix.ensure_snapshot  # the sandbox replaces it
 
 PATTERN_HASH = f"{snapio.state_hash(synth.make_s1()):016x}"
 EVAL = {"design": "ispd18_test1", "router": "r", "gr_wl": 10.0, "vias": 4, "ovfl_nets": 1,
@@ -232,14 +235,106 @@ def test_route_buffer_limit_stops_at_1040(sandbox, monkeypatch):
     assert status(sandbox, "gamer")["status"] == "route_buf_overflow"
 
 
-def test_frozen_route_buffer_limit_is_not_changed(sandbox, monkeypatch):
+def freeze():
     frozen = json.loads(run_matrix.FROZEN.read_text())
     run_matrix.FROZEN.write_text(json.dumps({**frozen, "frozen_commit": "abc"}))
-    before = run_matrix.FROZEN.read_bytes()
-    made = stub_router(monkeypatch, lambda c, n: {**good_report(c, n), "route_buf_overflow": 1})
+    return run_matrix.FROZEN.read_bytes()
+
+
+def limits(sandbox):
+    return json.loads((sandbox / "runs" / "t" / "route_len_per_pin.json").read_text())
+
+
+def stub_snapshot(monkeypatch, sandbox, needed):
+    """The real ensure_snapshot, whose pattern routing needs `needed` ints per pin."""
+    patch, source = sandbox / "a.patch", sandbox / "source.snap"
+    patch.write_text("")
+    snapio.write_snapshot(source, {**synth.make_s1(), "init": "z"})
+    made = []
+
+    def command(design, init, gpu, out, summary, length):
+        made.append(length)
+        return [sys.executable, "-c",
+                "import pathlib, shutil, sys; shutil.copy(sys.argv[1], sys.argv[2]); "
+                "pathlib.Path(sys.argv[3]).write_text(sys.argv[4])",
+                str(source), str(out), str(summary),
+                json.dumps({"route_buf_overflow": int(length < needed)})]
+
+    monkeypatch.setattr(run_matrix, "ensure_snapshot", ENSURE_SNAPSHOT)
+    monkeypatch.setattr(run_matrix, "SNAPS", sandbox / "snap")
+    monkeypatch.setattr(run_matrix, "PATCH", patch)
+    monkeypatch.setattr(run_matrix, "snapshot_command", command)
+    return made
+
+
+def overflows_below(needed):
+    return lambda c, n: {**good_report(c, n), "route_buf_overflow": int(n < needed)}
+
+
+def test_frozen_limit_is_doubled_but_not_written(sandbox, monkeypatch):
+    before = freeze()
+    made = stub_router(monkeypatch, overflows_below(500))
+    assert matrix(routers="gamer,ss", repeats="2") == 0
+    # the second GAMER run of the design starts where the first one ended
+    assert [n for c, n in made if c.router == "gamer"] == [130, 260, 520, 520]
+    assert run_matrix.FROZEN.read_bytes() == before
+    assert limits(sandbox) == {"ispd18_test1": 520}
+    assert status(sandbox, "gamer")["route_len_per_pin"] == 520
+    assert status(sandbox, "gamer", "timed_2")["route_len_per_pin"] == 520
+    assert "route_len_per_pin" not in status(sandbox, "ss")
+
+
+def test_snapshot_overflow_doubles_the_limit(sandbox, monkeypatch):
+    snapshots = stub_snapshot(monkeypatch, sandbox, needed=200)
+    made = stub_router(monkeypatch, good_report)
+    assert matrix(routers="gamer") == 0
+    assert snapshots == [130, 260] and [n for _, n in made] == [260]
+    assert json.loads(run_matrix.FROZEN.read_text())["route_len_per_pin"] == 260
+    assert not (sandbox / "runs" / "t" / "route_len_per_pin.json").exists()
+    assert status(sandbox, "gamer")["route_len_per_pin"] == 260
+
+
+def test_snapshot_overflow_in_the_frozen_case(sandbox, monkeypatch):
+    before = freeze()
+    snapshots = stub_snapshot(monkeypatch, sandbox, needed=200)
+    assert matrix("--snapshots-only") == 0
+    assert snapshots == [130, 260]
+    assert run_matrix.FROZEN.read_bytes() == before
+    assert limits(sandbox) == {"ispd18_test1": 260}
+    (sandbox / "snap" / "ispd18_test1.z.snap").unlink()
+    assert matrix("--snapshots-only") == 0
+    assert snapshots == [130, 260, 260]
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_snapshot_overflow_stops_at_1040(frozen, sandbox, monkeypatch):
+    if frozen:
+        freeze()
+    snapshots = stub_snapshot(monkeypatch, sandbox, needed=2000)
+    made = stub_router(monkeypatch, good_report)
+    assert matrix() == 1
+    assert snapshots == [130, 260, 520, 1040] and made == []
+    assert status(sandbox, "ss")["status"] == "route_buf_overflow"
+    assert not (sandbox / "snap" / "ispd18_test1.z.snap").exists()
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_doubled_limit_survives_a_failed_retry(frozen, sandbox, monkeypatch):
+    if frozen:
+        freeze()
+
+    def command(combo, out, snapshot, gpu, values, run_id):
+        if values["route_len_per_pin"] > 130:
+            return ["false"]
+        return [sys.executable, "-c", STUB, str(out), json.dumps(overflows_below(200)(combo, 130))]
+
+    monkeypatch.setattr(run_matrix, "router_command", command)
     assert matrix(routers="gamer") == 1
-    assert len(made) == 1 and run_matrix.FROZEN.read_bytes() == before
-    assert status(sandbox, "gamer")["status"] == "route_buf_overflow"
+    record = status(sandbox, "gamer")
+    assert (record["status"], record["route_len_per_pin"]) == ("fail", 260)
+    kept = (limits(sandbox)["ispd18_test1"] if frozen
+            else json.loads(run_matrix.FROZEN.read_text())["route_len_per_pin"])
+    assert kept == 260
 
 
 def test_snapshot_is_made_once_and_remade_when_stale(tmp_path, monkeypatch):
@@ -259,17 +354,19 @@ def test_snapshot_is_made_once_and_remade_when_stale(tmp_path, monkeypatch):
     monkeypatch.setattr(run_matrix, "SNAPS", tmp_path / "snap")
     monkeypatch.setattr(run_matrix, "PATCH", patch)
     monkeypatch.setattr(run_matrix, "snapshot_command", command)
+    monkeypatch.setattr(run_matrix, "RUNS", tmp_path / "runs")
     frozen = {"weak_mode": "blind", "route_len_per_pin": 130}
-    path = run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen)
+    path = run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen, "t")
     assert path == tmp_path / "snap" / "ispd18_test1.weak.snap" and made == ["weak"]
-    run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen)
+    run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen, "t")
     assert len(made) == 1
     os.utime(path, (1000, 1000))  # older than the patch
-    run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen)
+    run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, frozen, "t")
     assert len(made) == 2
     # weak now stands for another mode than the one the snapshot was made with
     with pytest.raises(run_matrix.RunFailed, match="nearl"):
-        run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60, {**frozen, "weak_mode": "nearl"})
+        run_matrix.ensure_snapshot("ispd18_test1", "weak", 1, 60,
+                                   {**frozen, "weak_mode": "nearl"}, "t")
     assert len(made) == 3
 
 
@@ -342,3 +439,42 @@ def test_collect_flags_a_trace_that_differs(sandbox, monkeypatch):
 def test_unknown_design_is_rejected(argv):
     with pytest.raises(SystemExit):
         run_matrix.main(argv)
+
+
+# ---- GPU: the ANBE parameters on the real router ----
+
+@pytest.mark.gpu
+def test_anbe_parameters_reach_the_real_router(tmp_path, monkeypatch, snap_ispd19_test3_z):
+    frozen = tmp_path / "frozen.json"
+    settings = json.loads(run_matrix.FROZEN.read_text())
+    monkeypatch.setattr(run_matrix, "FROZEN", frozen)
+    monkeypatch.setattr(run_matrix, "RUNS", tmp_path / "runs")
+
+    def run(tag, anbe):
+        frozen.write_text(json.dumps({**settings, "anbe": anbe}))
+        assert run_matrix.main(["--designs", "ispd19_test3", "--init", "z", "--routers", "ss_anbe",
+                                "--modes", "trace", "--gpu", str(SGR_GPU), "--tag", tag]) == 0
+        out = tmp_path / "runs" / tag / "ispd19_test3" / "z" / "ss_anbe" / "trace_1"
+        return (out, json.loads((out / "status.json").read_text()),
+                json.loads((out / "summary.json").read_text()))
+
+    out, plain, summary = run("default", {})
+    assert plain["status"] == "ok" and not (out / "anbe.kv").exists()
+    # every field of AnbeParams; layerWeight as the router fills it in for this design
+    every = summary["anbe_params"]
+    weights = every["layerWeight"]
+    assert len(weights) > 1
+    assert every == {"fTopo": [0.2, 0.5, 1], "pctl": 0.9, "sideStrip": 2,
+                     "theta": [0.9, 0.95, 0.99], "kappa": 8, "rhoStar": 3, "layerWeight": weights,
+                     "usableMin": 0.1}
+
+    out, listed, again = run("listed", every)
+    assert "--anbe-params" in (out / "cmd.txt").read_text()
+    assert listed["status"] == "ok" and again["anbe_params"] == every
+    assert listed["solution_sha256"] == plain["solution_sha256"]
+
+    out, changed, other = run("changed", {**every, "kappa": 2})
+    assert changed["status"] == "ok" and "kappa=2\n" in (out / "anbe.kv").read_text()
+    assert "--anbe-params" in (out / "cmd.txt").read_text()
+    assert other["anbe_params"]["kappa"] == 2 and other["max_batch"] != summary["max_batch"]
+    assert changed["solution_sha256"] != plain["solution_sha256"]
