@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <chrono>
 
+#include "core/error.h"
+
 namespace sgr {
 namespace {
 
@@ -294,7 +296,7 @@ std::vector<AttachOutcome> Engine::attachStep(std::vector<StepStat>* stats) {
     for (int i = 0; i < batchNets_; ++i) {
         if (termsLeft_[i] == 0) continue;
         if (terms[i] >= 0 && lengths[i] == 0)
-            throw std::logic_error("a backtrace on the GPU does not reach a source");
+            throw InternalError("a backtrace on the GPU does not reach a source");
         const bool stalled = terms[i] < 0;
         termsLeft_[i] = stalled ? 0 : termsLeft_[i] - 1;
         const bool left = termsLeft_[i] == 0;

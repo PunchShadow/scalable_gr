@@ -13,7 +13,7 @@ SUMMARY_KEYS = {
     "vias_ripped", "batches", "max_batch", "attachments", "requeued", "failed_nets",
     "ovfl_nets_before", "ovfl_nets_after", "ripup_s", "boundary_s", "batching_s", "maze_s", "rr_s",
     "launches", "launches_total", "peak_gpu_bytes", "peak_alloc_bytes", "snapshot_hash", "ripup",
-    "boundary", "mode", "gpu", "run_id",
+    "boundary", "mode", "gpu", "run_id", "batch_cap", "batch_order",
 }
 
 
@@ -35,10 +35,22 @@ def test_route_cli_on_s1(tmp_path):
     assert (summary["run_id"], summary["variant"], summary["init"]) == ('a "b"', "ss", "synth")
     assert (summary["ripup"], summary["boundary"], summary["mode"]) == ("net", "pad=0", "timed")
     assert (summary["rrr_iters"], summary["rounds"], summary["gpu"]) == (1, 5, SGR_GPU)
+    assert (summary["batch_cap"], summary["batch_order"]) == (0, "reverse")
     assert summary["launches_total"] == sum(summary["launches"].values()) > 0
     assert len(summary["snapshot_hash"]) == 16 and int(summary["snapshot_hash"], 16) > 0
     # the router and the evaluator agree on what is left
     assert summary["ovfl_nets_after"] == evaluate.evaluate(snap, sol)["ovfl_nets"]
+
+
+def test_batch_switches_on_s1(tmp_path):
+    path = s1_snap(tmp_path)
+    out = run_route(path, tmp_path / "o", batch_cap=3, batch_order="forward")
+    summary = out["summary"]
+    assert (summary["batch_cap"], summary["batch_order"]) == (3, "forward")
+    assert summary["max_batch"] <= 3
+    assert out["check"]["disconnected"] == []
+    one = run_route(path, tmp_path / "one", batch_cap=1)["summary"]
+    assert one["max_batch"] == 1 and one["batches"] == 4
 
 
 def test_trace_mode_gives_the_same_solution(tmp_path):
@@ -68,6 +80,9 @@ def test_route_cli_usage_error(tmp_path):
     ("--mode", "fast", "--mode must be"),
     ("--rounds", "0", "--rounds must be"),
     ("--rrr-iters", "0", "--rrr-iters must be"),
+    ("--batch-cap", "-1", "--batch-cap must be"),
+    ("--batch-cap", "many", "--batch-cap must be"),
+    ("--batch-order", "sideways", "--batch-order must be"),
 ])
 def test_route_cli_bad_values(option, value, message, tmp_path):
     done = route("--snapshot", s1_snap(tmp_path), "--out", tmp_path / "o", option, value)

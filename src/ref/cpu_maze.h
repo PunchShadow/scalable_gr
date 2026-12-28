@@ -47,7 +47,7 @@ struct Pick {
 Pick selectTarget(const RerouteTask& task, const std::vector<char>& termDone, const int32_t* dist);
 
 // target, ..., the first cell with dist == 0, following prev. Consecutive cells
-// share a row of one layer or an (x, y). Throws std::logic_error otherwise, and
+// share a row of one layer or an (x, y). Throws InternalError otherwise, and
 // for a chain that never reaches a source.
 std::vector<cell_t> backtrace(const Grid& g, cell_t target, const int32_t* dist,
                               const int32_t* prev);

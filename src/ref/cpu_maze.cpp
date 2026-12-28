@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
-#include <stdexcept>
+
+#include "core/error.h"
 
 namespace sgr::ref {
 namespace {
@@ -76,7 +77,7 @@ bool isWireHop(const Grid& g, cell_t a, cell_t b) {
     g.xyz(a, al, ax, ay);
     g.xyz(b, bl, bx, by);
     if (ax == bx && ay == by) return false;
-    throw std::logic_error("path hop is neither a wire nor a via");
+    throw InternalError("path hop is neither a wire nor a via");
 }
 
 }  // namespace
@@ -169,7 +170,7 @@ std::vector<cell_t> backtrace(const Grid& g, cell_t target, const int32_t* dist,
         const cell_t p = prev[c];
         if (p == c || p < 0 || p >= g.cells() ||
             path.size() >= static_cast<std::size_t>(g.cells()))
-            throw std::logic_error("backtrace does not reach a source");
+            throw InternalError("backtrace does not reach a source");
         isWireHop(g, c, p);  // throws for any other hop
         path.push_back(p);
         c = p;

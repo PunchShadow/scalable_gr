@@ -4,9 +4,11 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <stdexcept>
 #include <system_error>
 
 #include "core/cost.h"
+#include "core/error.h"
 #include "core/route_graph.h"
 #include "gpu/engine.h"
 #include "ref/cpu_maze.h"
@@ -69,7 +71,9 @@ public:
         sum_.nets_rerouted += static_cast<int64_t>(rip.tasks.size());
         sum_.wire_edges_ripped += rip.rippedWireEdges;
         sum_.vias_ripped += rip.rippedVias;
-        sum_.failed_nets = connected_ = 0;
+        rerouted_.clear();
+        failed_.clear();
+        for (const RerouteTask& task : rip.tasks) rerouted_.push_back(task.net);
         if (rip.tasks.empty()) return;
         {
             const Timer timer(sum_.boundary_s);
@@ -77,20 +81,20 @@ public:
         }
         engine_.uploadDemand(state_.demand);
 
-        const int64_t nets = static_cast<int64_t>(rip.tasks.size());
         std::vector<RerouteTask> queue = std::move(rip.tasks);
         while (!queue.empty()) {
             std::vector<std::vector<int>> batches;
             {
                 const Timer timer(sum_.batching_s);
-                batches = makeBatches(queue);
+                batches = makeBatches(queue, g, options_.batchCap);
+                // as in GGR the last batch, which has the smallest boxes, goes first
+                if (options_.batchOrder == "reverse") std::reverse(batches.begin(), batches.end());
             }
             const Timer timer(sum_.maze_s);
             std::vector<RerouteTask> retries;
-            // as in GGR the last batch, which has the smallest boxes, goes first
-            for (auto batch = batches.rbegin(); batch != batches.rend(); ++batch) {
+            for (const std::vector<int>& batch : batches) {
                 std::vector<RerouteTask*> tasks;
-                for (int i : *batch) tasks.push_back(&queue[i]);
+                for (int i : batch) tasks.push_back(&queue[i]);
                 routeBatch(params, tasks);
                 collectRetries(tasks, retries);
             }
@@ -98,15 +102,41 @@ public:
                       [](const RerouteTask& a, const RerouteTask& b) { return a.net < b.net; });
             queue = std::move(retries);
         }
-        if (connected_ + sum_.failed_nets != nets)
-            throw std::logic_error("an iteration ends with nets that are neither connected nor failed");
     }
+
+    // To be called after an iteration.
+    void selfCheck(int iter) const {
+        const auto require = [&](bool ok, const char* what) {
+            if (!ok)
+                throw InternalError("self-check after iteration " + std::to_string(iter) + ": " + what);
+        };
+        const Demand& demand = state_.demand;
+        Demand other;
+        engine_.downloadDemand(other);
+        require(other.wires == demand.wires && other.vias == demand.vias,
+                "the demand on the GPU is not that of the router's state");
+        other.wires.assign(other.wires.size(), 0);
+        other.vias.assign(other.vias.size(), 0);
+        for (const Net& net : state_.nets) applyRoute(other, net.route, +1);
+        require(other.wires == demand.wires && other.vias == demand.vias,
+                "the routes do not add up to the router's demand");
+        std::vector<int> unconnected;
+        for (int net : rerouted_)
+            if (!connected(state_.snap.grid, state_.nets[net])) unconnected.push_back(net);
+        std::vector<int> failed = failed_;
+        std::sort(failed.begin(), failed.end());
+        require(unconnected == failed, "nets are neither connected nor failed, or both");
+    }
+
+    int64_t failedNets() const { return static_cast<int64_t>(failed_.size()); }
 
 private:
     // All costs of a batch come from the demand at its start.
     void routeBatch(const CostParams& params, const std::vector<RerouteTask*>& tasks) {
+        const std::vector<const RerouteTask*> batch(tasks.begin(), tasks.end());
+        if (options_.onBatch) options_.onBatch(batch);
         engine_.computeCosts(params);
-        engine_.beginBatch({tasks.begin(), tasks.end()});
+        engine_.beginBatch(batch);
         engine_.sampleMemory();
         ++sum_.batches;
         sum_.max_batch = std::max(sum_.max_batch, static_cast<int64_t>(tasks.size()));
@@ -137,13 +167,12 @@ private:
         const Grid& g = state_.snap.grid;
         for (RerouteTask* task : tasks) {
             const Net& net = state_.nets[task->net];
-            if (connected(g, net)) {
-                ++connected_;
-            } else if (task->exclusive) {
-                ++sum_.failed_nets;
+            if (connected(g, net)) continue;
+            if (task->exclusive) {
+                failed_.push_back(task->net);
             } else {
                 ++sum_.requeued;
-                task->terms = terminalsOf(g, net);
+                resetTerminals(*task, g, net);
                 expandForRetry(*task, g);
                 retries.push_back(std::move(*task));
             }
@@ -154,20 +183,8 @@ private:
     const RouterOptions& options_;
     Engine& engine_;
     RouterSummary& sum_;
-    int64_t connected_ = 0;  // nets of this iteration
+    std::vector<int> rerouted_, failed_;  // nets of the last iteration, the former ascending
 };
-
-void selfCheck(const State& state, const Engine& engine) {
-    Demand other;
-    engine.downloadDemand(other);
-    if (other.wires != state.demand.wires || other.vias != state.demand.vias)
-        throw SelfCheckError("self-check: the demand on the GPU is not that of the router's state");
-    other.wires.assign(other.wires.size(), 0);
-    other.vias.assign(other.vias.size(), 0);
-    for (const Net& net : state.nets) applyRoute(other, net.route, +1);
-    if (other.wires != state.demand.wires || other.vias != state.demand.vias)
-        throw SelfCheckError("self-check: the final routes do not add up to the router's demand");
-}
 
 std::string quoted(const std::string& text) {
     std::string out = "\"";
@@ -196,6 +213,9 @@ void checkOptions(const RouterOptions& options) {
         throw std::invalid_argument("--mode must be timed or trace");
     if (options.rrrIters < 1) throw std::invalid_argument("--rrr-iters must be at least 1");
     if (options.rounds < 1) throw std::invalid_argument("--rounds must be at least 1");
+    if (options.batchCap < 0) throw std::invalid_argument("--batch-cap must be at least 0");
+    if (options.batchOrder != "reverse" && options.batchOrder != "forward")
+        throw std::invalid_argument("--batch-order must be reverse or forward");
     if (!options.anbeParams.empty()) notAvailable("--anbe-params");
     if (!options.dumpBatches.empty()) notAvailable("--dump-batch");
 }
@@ -214,6 +234,8 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
     sum.gpu = options.gpu;
     sum.rrr_iters = options.rrrIters;
     sum.rounds = options.rounds;
+    sum.batch_cap = options.batchCap;
+    sum.batch_order = options.batchOrder;
     sum.snapshot_hash = snap.stateHash();
     sum.ovfl_nets_before = overflowCount(state);
 
@@ -225,13 +247,16 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
     engine.uploadStatic(snap);
     engine.uploadDemand(state.demand);  // for the self-check, should there be nothing to do
 
-    {
-        const Timer timer(sum.rr_s);
-        Router router(state, options, engine, sum);
-        for (int iter = 1; iter <= options.rrrIters; ++iter) router.iterate(iter);
+    Router router(state, options, engine, sum);
+    for (int iter = 1; iter <= options.rrrIters; ++iter) {
+        {
+            const Timer timer(sum.rr_s);
+            router.iterate(iter);
+        }
+        router.selfCheck(iter);
     }
 
-    selfCheck(state, engine);
+    sum.failed_nets = router.failedNets();
     sum.ovfl_nets_after = overflowCount(state);
     sum.launches = engine.counters().launches;
     for (const auto& [name, count] : sum.launches) sum.launches_total += count;
@@ -258,6 +283,8 @@ std::string toJson(const RouterSummary& s) {
     number("gpu", s.gpu);
     number("rrr_iters", s.rrr_iters);
     number("rounds", s.rounds);
+    number("batch_cap", s.batch_cap);
+    text("batch_order", s.batch_order);
     number("nets_rerouted", s.nets_rerouted);
     number("wire_edges_ripped", s.wire_edges_ripped);
     number("vias_ripped", s.vias_ripped);

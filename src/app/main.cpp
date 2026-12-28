@@ -1,6 +1,6 @@
 // scalable-gr <subcommand> [options]
 // Exit codes: 0 done, 2 usage, input or output error; of `route` also 3 when nets are
-// left unconnected and 4 when its self-check fails.
+// left unconnected and 4 for an internal error, such as a failed self-check.
 
 #include <cstdio>
 #include <exception>
@@ -22,7 +22,8 @@ constexpr Command COMMANDS[] = {
     {"route",
      "--snapshot S --out DIR [--ripup net|edge] [--boundary pad=K|anbe] [--rrr-iters 1]\n"
      "      [--rounds 5] [--mode timed|trace] [--gpu 0] [--run-id ID] [--variant NAME]\n"
-     "      [--anbe-params F] [--dump-batch RR:B,...]",
+     "      [--anbe-params F] [--dump-batch RR:B,...]\n"
+     "      [--batch-cap 0] [--batch-order reverse|forward]",
      sgr::runRoute},
 };
 

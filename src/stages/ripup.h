@@ -40,4 +40,8 @@ RipupResult ripupNetLevel(State& state);
 // single terminal means the net is connected.
 std::vector<Terminal> terminalsOf(const Grid& g, const Net& net);
 
+// Makes terminalsOf(g, net) the terminals of the net's task, and box their box, which
+// grows when the net was routed outside it. ebox stays.
+void resetTerminals(RerouteTask& task, const Grid& g, const Net& net);
+
 }  // namespace sgr

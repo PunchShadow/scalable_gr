@@ -87,6 +87,27 @@ TEST_CASE("terminalsOf puts the largest piece first") {
     REQUIRE(t[2].cells == std::vector<cell_t>{g.idx(0, 5, 5)});
 }
 
+TEST_CASE("resetTerminals takes the pieces of the route and their box") {
+    State st = stateFromS1();
+    const Grid& g = st.snap.grid;
+    RerouteTask task;
+    task.net = 5;
+    task.box = task.ebox = {2, 3, 9, 7};  // of the pins (2, 7) and (9, 3)
+    resetTerminals(task, g, st.nets[5]);
+    REQUIRE(sameBox(task.box, Box{2, 3, 9, 7}));  // no route, nothing new
+
+    // a route from (2, 7) that leaves the box of the pins
+    Net net = st.nets[5];
+    net.route.wires = {g.idx(1, 2, 7), 2};
+    net.route.vias = {g.idx(0, 2, 7)};
+    task.ebox = {0, 0, 11, 9};
+    resetTerminals(task, g, net);
+    REQUIRE(task.terms.size() == 2);
+    REQUIRE(task.terms[0].cells.size() == 4);  // layer 0, then (2, 7) to (2, 9) on layer 1
+    REQUIRE(sameBox(task.box, Box{2, 3, 9, 9}));
+    REQUIRE(sameBox(task.ebox, Box{0, 0, 11, 9}));  // not touched
+}
+
 TEST_CASE("pad and retry expansion clamp to layout") {
     const Grid g = makeS1().grid;  // 12 x 10
     std::vector<RerouteTask> tasks(1);

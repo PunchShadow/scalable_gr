@@ -11,8 +11,11 @@
 #include <vector>
 
 #include "app/router.h"
+#include "core/error.h"
 #include "gpu/engine.h"
 #include "ref/cpu_maze.h"
+#include "stages/batching.h"
+#include "stages/boundary.h"
 #include "state_helpers.h"
 
 using namespace sgr;
@@ -424,6 +427,8 @@ TEST_CASE("SS routes S1 to a connected, consistent solution") {
     const RouterSummary s = runRouter(st, opts("net", "pad=0"));
     REQUIRE(s.nets_rerouted == 4);
     REQUIRE(s.failed_nets == 0);
+    REQUIRE(s.batch_cap == 0);
+    REQUIRE(s.batch_order == "reverse");
     requireRouted(st);
     REQUIRE(st.nets[3].route.wires == stateFromS1().nets[3].route.wires);  // not ripped up
     REQUIRE(st.nets[3].route.vias == stateFromS1().nets[3].route.vias);
@@ -523,10 +528,83 @@ TEST_CASE("later batches see the demand of earlier ones") {
     REQUIRE(s.launches.at("demand") == 6);
 }
 
+TEST_CASE("batches run in creation order or its reverse, requeued ones too") {
+    // rows of different lengths, some overlapping; the last net stalls (see above) and is
+    // requeued as one of several stalled nets
+    const std::vector<std::vector<Point>> nets{
+        {{1, 1}, {10, 1}}, {{2, 1}, {8, 1}}, {{3, 1}, {6, 1}}, {{1, 4}, {5, 4}},
+        {{2, 4}, {4, 4}},  {{2, 7}, {9, 3}}, {{1, 6}, {4, 9}}, {{3, 5}, {5, 8}}};
+    RouterOptions o = opts("net", "pad=0");
+    o.rounds = 1;
+    o.batchCap = GENERATE(0, 2);
+    o.batchOrder = GENERATE("reverse", "forward");
+    INFO("cap " << o.batchCap << ", " << o.batchOrder);
+
+    std::vector<std::vector<int>> ran;  // nets of each batch
+    std::vector<int> retries;           // of its first task
+    std::vector<RerouteTask> seen;
+    o.onBatch = [&](const std::vector<const RerouteTask*>& tasks) {
+        ran.emplace_back();
+        for (const RerouteTask* t : tasks) {
+            ran.back().push_back(t->net);
+            seen.push_back(*t);
+            REQUIRE(t->retries == tasks.front()->retries);
+        }
+        retries.push_back(tasks.front()->retries);
+    };
+    State st = unroutedState(nets);
+    const Grid g = st.snap.grid;
+    const RouterSummary s = runRouter(st, o);
+    REQUIRE(s.failed_nets == 0);
+    requireRouted(st);
+    REQUIRE(s.batches == static_cast<int64_t>(ran.size()));
+    REQUIRE(std::is_sorted(retries.begin(), retries.end()));
+    REQUIRE(retries.back() == 4);
+
+    // each pass over the queue: the batches of its tasks, in the asked order
+    for (int pass = 0; pass <= 4; ++pass) {
+        INFO("pass " << pass);
+        std::vector<RerouteTask> queue;
+        for (const RerouteTask& t : seen)
+            if (t.retries == pass) queue.push_back(t);
+        std::sort(queue.begin(), queue.end(),
+                  [](const RerouteTask& a, const RerouteTask& b) { return a.net < b.net; });
+        std::vector<std::vector<int>> expected;
+        for (const auto& batch : makeBatches(queue, g, o.batchCap)) {
+            expected.emplace_back();
+            for (int i : batch) expected.back().push_back(queue[i].net);
+        }
+        REQUIRE(expected.size() > 1);
+        if (o.batchOrder == "reverse") std::reverse(expected.begin(), expected.end());
+        std::vector<std::vector<int>> actual;
+        for (std::size_t b = 0; b < ran.size(); ++b)
+            if (retries[b] == pass) actual.push_back(ran[b]);
+        REQUIRE(actual == expected);
+    }
+}
+
 TEST_CASE("inconsistent demand fails the self-check") {
     State st = stateFromS1();
     ++st.demand.wires[st.snap.grid.idx(3, 5, 5)];
-    REQUIRE_THROWS_AS(runRouter(st, opts("net", "pad=0")), SelfCheckError);
+    REQUIRE_THROWS_AS(runRouter(st, opts("net", "pad=0")), InternalError);
+}
+
+TEST_CASE("the self-check runs after every iteration") {
+    State st = stateFromS1();
+    RouterOptions o = opts("net", "pad=0");
+    o.rrrIters = 3;
+    int batches = 0;
+    // breaks the demand during the first iteration
+    o.onBatch = [&](const std::vector<const RerouteTask*>&) {
+        if (++batches == 1) ++st.demand.wires[st.snap.grid.idx(3, 5, 5)];
+    };
+    REQUIRE_THROWS_WITH(runRouter(st, o), Catch::Contains("self-check after iteration 1"));
+
+    State good = stateFromS1();
+    batches = 0;
+    o.onBatch = [&](const std::vector<const RerouteTask*>&) { ++batches; };
+    const RouterSummary s = runRouter(good, o);
+    REQUIRE(batches == s.batches);
 }
 
 TEST_CASE("router options are checked") {
@@ -549,4 +627,10 @@ TEST_CASE("router options are checked") {
     o = {};
     o.mode = "fast";
     fails(o, "--mode must be");
+    o = {};
+    o.batchCap = -1;
+    fails(o, "--batch-cap must be");
+    o = {};
+    o.batchOrder = "sideways";
+    fails(o, "--batch-order must be");
 }

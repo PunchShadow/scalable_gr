@@ -12,6 +12,7 @@
 
 #include "app/commands.h"
 #include "app/router.h"
+#include "core/error.h"
 
 namespace sgr {
 namespace {
@@ -44,12 +45,14 @@ RouterOptions routerOptions(const Options& given) {
     text("--ripup", o.ripup);
     text("--boundary", o.boundary);
     text("--mode", o.mode);
+    text("--batch-order", o.batchOrder);
     text("--out", o.outDir);
     text("--run-id", o.runId);
     text("--variant", o.variant);
     text("--anbe-params", o.anbeParams);
     o.rrrIters = intOption(given, "--rrr-iters", o.rrrIters, 1);
     o.rounds = intOption(given, "--rounds", o.rounds, 1);
+    o.batchCap = intOption(given, "--batch-cap", o.batchCap, 0);
     o.gpu = intOption(given, "--gpu", o.gpu, 0);
     if (given.count("--dump-batch")) o.dumpBatches = batchList(given.at("--dump-batch"));
     try {
@@ -66,7 +69,8 @@ int runRoute(const Args& args) {
     const Options given =
         parseOptions(args, {"--snapshot", "--out"},
                      {"--ripup", "--boundary", "--rrr-iters", "--rounds", "--mode", "--gpu",
-                      "--run-id", "--variant", "--anbe-params", "--dump-batch"});
+                      "--run-id", "--variant", "--anbe-params", "--dump-batch", "--batch-cap",
+                      "--batch-order"});
     const RouterOptions options = routerOptions(given);
     State state = loadState(given.at("--snapshot"));
     // before the long part, to fail early
@@ -76,7 +80,7 @@ int runRoute(const Args& args) {
     RouterSummary summary;
     try {
         summary = runRouter(state, options);
-    } catch (const SelfCheckError& error) {
+    } catch (const InternalError& error) {
         std::fprintf(stderr, "scalable-gr: %s\n", error.what());
         return 4;
     }

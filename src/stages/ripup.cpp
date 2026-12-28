@@ -87,4 +87,9 @@ std::vector<Terminal> terminalsOf(const Grid& g, const Net& net) {
     return terms;
 }
 
+void resetTerminals(RerouteTask& task, const Grid& g, const Net& net) {
+    task.terms = terminalsOf(g, net);
+    task.box = boundingBox(g, task.terms);
+}
+
 }  // namespace sgr

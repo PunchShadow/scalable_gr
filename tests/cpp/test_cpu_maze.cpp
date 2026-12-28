@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <random>
-#include <stdexcept>
 #include <vector>
 
+#include "core/error.h"
 #include "ref/cpu_maze.h"
 #include "synth.h"
 
@@ -367,16 +367,16 @@ TEST_CASE("backtrace rejects a broken prev chain") {
     const Grid& g = m.g;
     const cell_t a = g.idx(2, 1, 1), b = g.idx(2, 4, 1);
     m.dist[a] = m.dist[b] = 5;
-    REQUIRE_THROWS_AS(m.trace(a), std::logic_error);  // prev = self, not a source
+    REQUIRE_THROWS_AS(m.trace(a), InternalError);  // prev = self, not a source
     m.prev[a] = b;
     m.prev[b] = a;
-    REQUIRE_THROWS_AS(m.trace(a), std::logic_error);  // cycle
+    REQUIRE_THROWS_AS(m.trace(a), InternalError);  // cycle
     const cell_t diagonal = g.idx(2, 4, 2);
     m.prev[a] = diagonal;
     m.dist[diagonal] = 0;
-    REQUIRE_THROWS_AS(m.trace(a), std::logic_error);  // neither a wire nor a via
-    REQUIRE_THROWS_AS(ref::pathToRoute(g, {a, diagonal}), std::logic_error);
-    REQUIRE_THROWS_AS(m.costOf({a, diagonal}), std::logic_error);
+    REQUIRE_THROWS_AS(m.trace(a), InternalError);  // neither a wire nor a via
+    REQUIRE_THROWS_AS(ref::pathToRoute(g, {a, diagonal}), InternalError);
+    REQUIRE_THROWS_AS(m.costOf({a, diagonal}), InternalError);
 }
 
 TEST_CASE("backtrace rejects a wire hop on layer 0") {
@@ -388,6 +388,6 @@ TEST_CASE("backtrace rejects a wire hop on layer 0") {
     m.dist[a] = 5;
     m.prev[a] = b;
     m.dist[b] = 0;
-    REQUIRE_THROWS_AS(m.trace(a), std::logic_error);
-    REQUIRE_THROWS_AS(ref::pathToRoute(g, {a, b}), std::logic_error);
+    REQUIRE_THROWS_AS(m.trace(a), InternalError);
+    REQUIRE_THROWS_AS(ref::pathToRoute(g, {a, b}), InternalError);
 }
