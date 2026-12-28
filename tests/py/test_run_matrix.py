@@ -370,6 +370,108 @@ def test_snapshot_is_made_once_and_remade_when_stale(tmp_path, monkeypatch):
     assert len(made) == 3
 
 
+def contents(directory):
+    return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+
+@pytest.mark.parametrize("earlier", ["ok", "fail"])
+@pytest.mark.parametrize("mode, reason", [("timed", "gpu_busy"), ("trace", "disk_low")])
+def test_a_run_that_cannot_start_keeps_the_earlier_result(earlier, mode, reason, sandbox,
+                                                          monkeypatch, capsys):
+    made = stub_router(monkeypatch, good_report)
+    if earlier == "fail":
+        monkeypatch.setattr(run_matrix, "eval_command", lambda *args: ["false"])
+    matrix(modes=mode)
+    assert status(sandbox, "ss", f"{mode}_1")["status"] == earlier
+    before = contents(run_dir(sandbox, "ss", f"{mode}_1"))
+    monkeypatch.setattr(run_matrix, "gpu_compute_pids", lambda g: [1])
+    monkeypatch.setattr(run_matrix, "free_bytes", lambda path: 0)
+    assert matrix("--force", modes=mode) == 1
+    assert contents(run_dir(sandbox, "ss", f"{mode}_1")) == before and len(made) == 1
+    assert f"{reason}: 1" in capsys.readouterr().out
+
+
+def test_gpu_busy_before_a_retry_is_recorded(sandbox, monkeypatch):
+    made = stub_router(monkeypatch, good_report)
+    assert matrix(routers="gamer") == 0
+    made = stub_router(monkeypatch, overflows_below(200))
+    monkeypatch.setattr(run_matrix, "gpu_compute_pids", lambda g: [1] * len(made))
+    assert matrix("--force", routers="gamer") == 1
+    assert [length for _, length in made] == [130]
+    assert status(sandbox, "gamer")["status"] == "gpu_busy"
+
+
+def test_unreadable_status_counts_as_not_ok(sandbox, monkeypatch, capsys):
+    made = stub_router(monkeypatch, good_report)
+    assert matrix(routers="ss,full") == 0
+    path = run_dir(sandbox, "ss", "timed_1") / "status.json"
+    path.write_text(path.read_text()[:20])
+    code, rows, _ = table(sandbox)
+    assert code == 0 and rows["ss"]["n_timed"] == "0" and rows["full"]["n_timed"] == "1"
+    assert f"{path.parent}: no readable status.json" in capsys.readouterr().err
+    assert matrix(routers="ss,full") == 0
+    assert [combo.router for combo, _ in made] == ["ss", "full", "ss"]
+    assert status(sandbox, "ss")["status"] == "ok"
+
+
+def test_a_kill_during_the_write_leaves_no_status(sandbox, monkeypatch):
+    stub_router(monkeypatch, good_report)
+
+    def killed(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run_matrix.os, "replace", killed)
+        with pytest.raises(KeyboardInterrupt):
+            matrix()
+    directory = run_dir(sandbox, "ss", "timed_1")
+    assert (directory / "ran").exists() and not (directory / "status.json").exists()
+    assert matrix() == 0
+    assert not list(directory.glob("status.json.*"))
+
+
+def test_failed_snapshot_is_tried_once_per_design(sandbox, monkeypatch):
+    stub_snapshot(monkeypatch, sandbox, needed=0)
+    made = []
+    monkeypatch.setattr(run_matrix, "snapshot_command",
+                        lambda design, *args: made.append(design) or ["false"])
+    assert run_matrix.main(["--designs", "smoke", "--init", "z", "--routers", "ss,full",
+                            "--modes", "timed", "--repeats", "2", "--tag", "t"]) == 1
+    assert made == run_matrix.SETS["smoke"]
+    for router in ("ss", "full"):
+        for run in ("timed_1", "timed_2"):
+            assert (status(sandbox, router, run)["status"],
+                    status(sandbox, router, run)["returncode"]) == ("fail", 1)
+            assert "snapshot run failed" in (run_dir(sandbox, router, run) / "log.txt").read_text()
+
+
+def test_failed_snapshot_keeps_an_ok_result(sandbox, monkeypatch):
+    stub_router(monkeypatch, good_report)
+    assert matrix() == 0
+    before = contents(run_dir(sandbox, "ss", "timed_1"))
+
+    def broken(*args):
+        raise run_matrix.RunFailed("no snapshot")
+
+    monkeypatch.setattr(run_matrix, "ensure_snapshot", broken)
+    assert matrix("--force") == 1
+    assert contents(run_dir(sandbox, "ss", "timed_1")) == before
+
+
+def test_collect_names_the_runs_that_are_not_ok(sandbox, monkeypatch, capsys):
+    stub_router(monkeypatch, good_report)
+    assert matrix(modes="timed,trace", repeats="3") == 0
+    busy = run_dir(sandbox, "ss", "timed_2")
+    (busy / "status.json").write_text(json.dumps({"status": "gpu_busy"}))
+    (run_dir(sandbox, "ss", "trace_1") / "status.json").unlink()
+    capsys.readouterr()
+    code, rows, _ = table(sandbox)
+    errors = capsys.readouterr().err.splitlines()
+    assert code == 0 and rows["ss"]["n_timed"] == "2"
+    assert errors == [f"collect: {busy}: gpu_busy",
+                      f"collect: {run_dir(sandbox, 'ss', 'trace_1')}: no readable status.json"]
+
+
 def test_snapshots_only(sandbox, monkeypatch):
     made = stub_router(monkeypatch, good_report)
     assert matrix("--snapshots-only") == 0

@@ -19,7 +19,11 @@ gpu_idle_checked and solution_sha256. status is one of
   disk_low             less than 20 GB were free for a trace run
   pr_state_mismatch    GAMER did not start from the state of the snapshot
   route_buf_overflow   GAMER's routes do not fit even the largest allowed limit
-A run that is not ok does not stop the others; the exit code is then 1.
+A run that is not ok does not stop the others; the exit code is then 1. A status.json that
+cannot be read counts as not ok. An earlier result is deleted only when the new run is about
+to start: the directory stays as it is when the run ends gpu_busy or disk_low before that,
+and an ok one also when its snapshot fails. A snapshot that failed is not tried again for the
+other runs of the design.
 
 The sweep rounds, the ANBE parameters and GAMER's route length limit come from frozen.json.
 A route buffer overflow, in a snapshot run or a GAMER run, repeats the run with twice the
@@ -82,7 +86,8 @@ MODES = ("timed", "trace")
 MAX_ROUTE_LEN_PER_PIN = 1040
 MIN_TRACE_FREE_BYTES = 20 * 2**30
 OUTPUTS = ("cmd.txt", "log.txt", "status.json", "summary.json", "solution.sol", "eval.json",
-           "steps.csv", "batches.csv", "nets.csv", "anbe.kv")
+           "steps.csv", "batches.csv", "nets.csv", "anbe.kv", "status.json.partial")
+CANNOT_START = ("gpu_busy", "disk_low")
 
 
 class Combo(NamedTuple):
@@ -247,12 +252,27 @@ def foreign_pids(gpu):
     return [pid for pid in gpu_compute_pids(gpu) if not _descends_from(pid, os.getpid())]
 
 
+def read_status(directory):
+    """The status.json of a run directory; {} if there is none or it cannot be read."""
+    try:
+        record = json.loads((directory / "status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) and "status" in record else {}
+
+
+def _write_status(directory, record):
+    """Write status.json through a rename, so that a kill leaves no half of it."""
+    partial = directory / "status.json.partial"
+    partial.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    os.replace(partial, directory / "status.json")
+
+
 def free_bytes(path):
     return shutil.disk_usage(path).free
 
 
 def _clean(out):
-    out.mkdir(parents=True, exist_ok=True)
     for name in OUTPUTS:
         (out / name).unlink(missing_ok=True)
 
@@ -267,6 +287,8 @@ def _attempt(combo, args, frozen, snapshot, record):
             raise RunFailed(f"GPU {args.gpu} is used by processes {busy}", "gpu_busy")
     elif free_bytes(out) < MIN_TRACE_FREE_BYTES:
         raise RunFailed(f"less than {MIN_TRACE_FREE_BYTES >> 30} GB free under {out}", "disk_low")
+    if record["wall_s"] is None:  # the first attempt; from here on the run starts
+        _clean(out)
     run_id = f"{args.tag}.{combo.design}.{combo.init}.{combo.router}.{combo.mode}_{combo.rep}"
     command = router_command(combo, out, snapshot, args.gpu, frozen, run_id)
     evaluation = eval_command(snapshot, out)
@@ -298,10 +320,17 @@ def _attempt(combo, args, frozen, snapshot, record):
     return summary
 
 
-def _run(combo, args, record):
+def _run(combo, args, record, broken):
     """Make one run, repeating a GAMER run whose routes overflow the route buffer."""
+    if combo.design in broken:
+        raise broken[combo.design]
     frozen = load_frozen()
-    snapshot = ensure_snapshot(combo.design, combo.init, args.gpu, args.timeout, frozen, args.tag)
+    try:
+        snapshot = ensure_snapshot(combo.design, combo.init, args.gpu, args.timeout, frozen,
+                                   args.tag)
+    except Exception as error:
+        broken[combo.design] = error
+        raise
     if ROUTERS[combo.router] is not None:
         _attempt(combo, args, frozen, snapshot, record)
         return
@@ -313,27 +342,37 @@ def _run(combo, args, record):
     with_route_buffer(combo.design, args.tag, route)
 
 
-def run_one(combo, args):
-    """Run `combo` unless it is done already; returns its status."""
+def run_one(combo, args, broken):
+    """Run `combo` unless it is done already; returns its status.
+
+    `broken` maps the designs whose snapshot failed in this invocation to the error.
+    """
     out = combo.directory(args.tag)
-    done = out / "status.json"
-    if not args.force and done.is_file() and json.loads(done.read_text())["status"] == "ok":
+    if not args.force and read_status(out).get("status") == "ok":
         print(f"SKIP {out}: already ok", flush=True)
         return "ok"
-    _clean(out)
+    out.mkdir(parents=True, exist_ok=True)
     record = {"status": "ok", "returncode": None, "wall_s": None, "gpu_idle_checked": False,
               "solution_sha256": None}
     try:
-        _run(combo, args, record)
+        _run(combo, args, record, broken)
     except Exception as error:  # whatever goes wrong, the other runs go on
         expected = isinstance(error, RunFailed)
         record["status"] = error.status if expected else "fail"
         if expected and error.returncode is not None:
             record["returncode"] = error.returncode
+        print(f"run_matrix: {out}: {error}", file=sys.stderr, flush=True)
+        # _clean removes status.json, so one that is still there is of an earlier run
+        cannot_start = record["status"] in CANNOT_START
+        if ((out / "status.json").is_file()
+                and (cannot_start or read_status(out).get("status") == "ok")):
+            print(f"DONE {out}: {record['status']}, the earlier result is kept", flush=True)
+            return record["status"]
+        if record["wall_s"] is None and not cannot_start:
+            _clean(out)
         with open(out / "log.txt", "a", encoding="utf-8") as f:
             f.write(f"run_matrix: {error}\n" if expected else traceback.format_exc())
-        print(f"run_matrix: {out}: {error}", file=sys.stderr, flush=True)
-    done.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    _write_status(out, record)
     took = "" if record["wall_s"] is None else f" {record['wall_s']:.1f} s"
     print(f"DONE {out}: {record['status']}{took}", flush=True)
     return record["status"]
@@ -398,7 +437,8 @@ def main(argv=None):
         return 1 if failed else 0
 
     start = time.monotonic()
-    counts = collections.Counter(run_one(combo, args) for combo in combos)
+    broken = {}
+    counts = collections.Counter(run_one(combo, args, broken) for combo in combos)
     print(f"{len(combos)} runs in {time.monotonic() - start:.0f} s; "
           + ", ".join(f"{status}: {n}" for status, n in sorted(counts.items())))
     return 0 if set(counts) <= {"ok"} else 1

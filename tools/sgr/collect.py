@@ -2,11 +2,11 @@
 
 python -m sgr.collect --tag TAG --out work/runs/TAG/comparison.csv
 
-Only runs whose status.json says ok count. Quality columns come from eval.json, which the
-evaluator wrote, times and counts from the router's summary.json of the timed runs, the
-dram columns from that of the trace run. A column that does not apply or has no run is
-empty. rr_s is the time of the maze iterations; rr_s_std is the sample standard deviation
-(0 for one run); peak_gpu_mb is the largest of the runs, in MiB.
+Only runs whose status.json says ok count; the others are named on stderr. Quality columns come
+from eval.json, which the evaluator wrote, times and counts from the router's summary.json of
+the timed runs, the dram columns from that of the trace run. A column that does not apply or
+has no run is empty. rr_s is the time of the maze iterations; rr_s_std is the sample standard
+deviation (0 for one run); peak_gpu_mb is the largest of the runs, in MiB.
 
 Timed runs of a scalable-gr variant must agree in eval.json, nets_rerouted, batches,
 max_batch, launches_total and the solution file; otherwise the nondeterministic column
@@ -39,10 +39,8 @@ def _json(path):
 
 def _load(directory, gamer):
     """What one ok run reports, under one set of names for both routers; None if not ok."""
-    if not (directory / "status.json").is_file():
-        return None
-    status = _json(directory / "status.json")
-    if status["status"] != "ok":
+    status = run_matrix.read_status(directory)
+    if status.get("status") != "ok":
         return None
     summary, result = _json(directory / "summary.json"), _json(directory / "eval.json")
     if gamer:
@@ -129,6 +127,12 @@ def main(argv=None):
         writer = csv.DictWriter(f, COLUMNS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
+
+    for path in sorted(directories, key=_order):
+        for run in sorted([*path.glob("timed_*"), *path.glob("trace_*")]):
+            found = run_matrix.read_status(run).get("status", "no readable status.json")
+            if found != "ok":
+                print(f"collect: {run}: {found}", file=sys.stderr)
 
     status = 0
     for entry in rows:
