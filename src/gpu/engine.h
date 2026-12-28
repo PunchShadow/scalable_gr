@@ -48,6 +48,12 @@ struct AttachOutcome {
     bool stalled;   // no unattached terminal is reachable; the net has left the batch
 };
 
+// Microseconds by repetition, each of one launch from an idle GPU to an idle GPU.
+struct KernelTimes {
+    std::vector<double> reset, via, sweepH, sweepV;  // the kernels of timed mode
+    std::vector<double> refH, refV;  // the reference kernel on the layers of either sweep
+};
+
 // The router's state on one GPU. All arrays are L*N*N in GGR indexing. Errors of
 // CUDA throw std::runtime_error, arrays of a wrong size std::invalid_argument.
 class Engine {
@@ -95,6 +101,10 @@ public:
     // for them in timed mode, which neither synchronises nor counts, is an error.
     void runSchedule(std::vector<StepStat>* stats = nullptr,
                      std::optional<int> rounds = std::nullopt);
+    // For benchmarks: times the kernels in turn, `warmUps` + `repeat` times, and returns the
+    // times of the last `repeat`. Every launch starts from the state after the reset and the
+    // first via step, which is also the state this leaves.
+    KernelTimes timeKernels(int warmUps, int repeat);
     void downloadDist(std::vector<int32_t>& dist) const;
     void downloadDist(std::vector<int32_t>& dist, std::vector<int32_t>& prev) const;
 
@@ -134,6 +144,9 @@ private:
     void launchVia(const char* name, bool counting);
     // The wire layers firstLayer, firstLayer + layerStep, ...
     void launchSweep(const char* name, int firstLayer, int layerStep, bool counting);
+    void launchReference(int firstLayer, int layerStep);  // ref_kernel.cu; layers as launchSweep
+
+    int firstLayer(bool vertical) const { return grid_.vertical(1) == vertical ? 1 : 2; }
 
     // The rounds after which nothing changes any more, at most MAX_ROUNDS.
     void runUntilConverged(std::vector<StepStat>* stats);

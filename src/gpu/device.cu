@@ -18,6 +18,12 @@ void checkLaunch(const char* name) {
     if (error != cudaSuccess) checkCuda(error, (std::string("launch of ") + name).c_str());
 }
 
+std::string pciBusId(int device) {
+    char text[32];
+    SGR_CUDA(cudaDeviceGetPCIBusId(text, sizeof text, device));
+    return text;
+}
+
 namespace detail {
 
 void* deviceAlloc(std::size_t bytes) {

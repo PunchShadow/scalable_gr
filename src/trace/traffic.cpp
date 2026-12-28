@@ -37,7 +37,7 @@ constexpr const char* BASIS =
     "backtrace, set_sources and demand access single cells and count 0, and so does cost_changed, "
     "which only traces.";
 
-// The numbers are lines of cost_kernels.cu and sweep_kernels.cu.
+// Numbers are lines of cost_kernels.cu; the other kernels are in sweep_kernels.cu.
 const std::vector<KindUse>& touchedTable() {
     static const std::vector<KindUse> table{
         // 67: stops at layer 0 and at the last slot of a row, then at the capacity;
@@ -56,22 +56,22 @@ const std::vector<KindUse>& touchedTable() {
         // 104 and 115, launched at 153: unconditional from layer 1 on
         {"cost_prefix", {{"cost", 4, "wire_storage"}}, {{"prefix", 8, "wire_storage"}}},
         {"cost_changed", {}, {}},
-        // 89-90: unconditional
+        // initDistKernel: unconditional
         {"init_dist", {}, {{"dist", 4, "storage"}, {"prev", 4, "storage"}}},
         {"set_sources", {}, {}},
-        // 102: owner of every cell of the storage; 104: `finished` where there is one, dist
+        // resetKernel: owner of every cell of the storage; `finished` where there is one, dist
         // unless finished, and a store unless dist is 0, which holds for the few cells routed
-        // so far and is not known here, so they count as stored; 105: prev
+        // so far and is not known here, so they count as stored; prev with an owner
         {"reset",
          {{"owner", 4, "storage"}, {"finished", 1, "owned"}, {"dist", 4, "A"}},
          {{"dist", 4, "owned"}, {"prev", 4, "owned"}}},
-        // 115: one check per stack, which ends the thread without an owner; 124 and 128: all
-        // layers; 70-71: only on a decrease
+        // viaKernel: one check per stack, which ends the thread without an owner; dist and
+        // viaCost on all layers; settle() stores only on a decrease
         {"via",
          {{"owner", 4, "X"}, {"dist", 4, "owned"}, {"via_cost", 4, "owned"}},
          {{"dist", 4, "D"}, {"prev", 4, "D"}}},
-        // 170: owner of every cell on every layer; 174: dist only with an owner; 175: prefix
-        // without a condition; 70-71: only on a decrease
+        // sweepKernel: owner of every cell on every layer; dist only with an owner; prefix
+        // without a condition; settle() stores only on a decrease
         {"sweep_h",
          {{"owner", 4, "X"}, {"dist", 4, "owned"}, {"prefix", 8, "X"}},
          {{"dist", 4, "D"}, {"prev", 4, "D"}}},

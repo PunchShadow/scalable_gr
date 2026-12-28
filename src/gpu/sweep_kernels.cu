@@ -9,32 +9,12 @@
 //   - candidates are compared by (cost, source cell), a total order, so the best one does
 //     not depend on the order in which a scan combines them.
 
-#include <cuda_runtime.h>
-
-#include <algorithm>
-
-#include "gpu/engine.h"
+#include "gpu/rows.h"
 
 namespace sgr {
 namespace {
 
-constexpr int CELL_THREADS = 256;   // of the kernels with one thread per cell or via stack
-constexpr int SWEEP_THREADS = 256;  // of a block, which handles one row
-constexpr int MAX_RUN = Engine::MAX_N / SWEEP_THREADS;  // cells per thread
-
-// The state of a schedule as the kernels see it.
-struct View {
-    Grid g;
-    const int32_t* owner;
-    const uint8_t* finished;
-    int32_t *dist, *prev;
-    int64_t* counts;  // D and ties
-
-    // The owners of a layer's cells, by index within the layer.
-    __device__ __forceinline__ const int32_t* layerOwner(int l) const {
-        return owner + (g.vertical(l) ? g.N * g.N : 0);
-    }
-};
+constexpr int CELL_THREADS = 256;  // of the kernels with one thread per cell or via stack
 
 // A source of a line: its dist minus or plus its position. Adding a position to
 // none() must not overflow.
@@ -101,7 +81,7 @@ __global__ void sourcesKernel(int32_t* dist, const cell_t* sources, int count) {
 __global__ void resetKernel(View v) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x, layerSize = v.g.N * v.g.N;
     if (c >= v.g.cells()) return;
-    const int owner = v.layerOwner(c / layerSize)[c % layerSize];
+    const int owner = v.owner[v.layerOwner(c / layerSize) + c % layerSize];
     if (owner < 0) return;
     if (v.finished[owner] || v.dist[c] > 0) v.dist[c] = INF_DIST;
     v.prev[c] = c;
@@ -150,20 +130,17 @@ __device__ __forceinline__ Carry join(const Carry& first, const Carry& second) {
     return second.border ? second : Carry{better(first.best, second.best), first.border};
 }
 
-// One block per row, one layer per blockIdx.y. A segment is a maximal run of cells of the
-// same owner; cells without an owner are never sources. Each thread takes up to MAX_RUN
-// consecutive cells. It first computes what its cells pass on in both directions, the
-// block scans that over the threads, and then each thread settles its own cells.
+// A segment is a maximal run of cells of the same owner; cells without an owner are never
+// sources. Each thread first computes what its cells pass on in both directions, the block
+// scans that over the threads, and then each thread settles its own cells.
 template <bool COUNTING>
 __global__ void sweepKernel(View v, const int64_t* prefix, int firstLayer, int layerStep) {
     __shared__ Carry up[SWEEP_THREADS], down[SWEEP_THREADS];
-    const Grid& g = v.g;
-    const int l = firstLayer + blockIdx.y * layerStep, row = blockIdx.x;
-    if (row >= g.acrossLen(l)) return;  // the whole block
-    const int len = g.alongLen(l), run = (len + SWEEP_THREADS - 1) / SWEEP_THREADS;
-    const int t = threadIdx.x, lo = min(t * run, len), n = min(run, len - lo);
-    const cell_t first = l * g.N * g.N + row * g.N + lo;
-    const int32_t* owner = v.layerOwner(l) + row * g.N + lo;
+    const RowRun r = rowRun(v, firstLayer, layerStep);
+    if (r.len == 0) return;  // the whole block
+    const int t = threadIdx.x, len = r.len, lo = r.lo, n = r.n;
+    const cell_t first = r.first;
+    const int32_t* owner = v.owner + r.owner;
 
     int32_t old[MAX_RUN];
     int64_t pos[MAX_RUN];
@@ -247,10 +224,10 @@ void Engine::launchVia(const char* name, bool counting) {
 void Engine::launchSweep(const char* name, int firstLayer, int layerStep, bool counting) {
     if (firstLayer >= grid_.L) return;  // no such layer
     const View v{grid_, owner_.get(), finished_.get(), dist_.get(), prev_.get(), stepCounts_.get()};
-    const dim3 rows(std::max(grid_.X, grid_.Y), (grid_.L - 1 - firstLayer) / layerStep + 1);
     const auto kernel = counting ? sweepKernel<true> : sweepKernel<false>;
     SGR_LAUNCH(counters_, name,
-               kernel<<<rows, SWEEP_THREADS>>>(v, prefix_.get(), firstLayer, layerStep));
+               kernel<<<rowBlocks(grid_, firstLayer, layerStep), SWEEP_THREADS>>>(
+                   v, prefix_.get(), firstLayer, layerStep));
 }
 
 }  // namespace sgr

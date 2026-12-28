@@ -188,7 +188,7 @@ StepStat Engine::traceStep(char axis, int round, Launch launch) {
 }
 
 int64_t Engine::traceRound(int round, std::vector<StepStat>& steps) {
-    const int firstV = grid_.vertical(1) ? 1 : 2, firstH = 3 - firstV;
+    const int firstH = firstLayer(false), firstV = firstLayer(true);
     steps.push_back(traceStep('H', round, [&] { launchSweep("sweep_h", firstH, 2, true); }));
     steps.push_back(traceStep('V', round, [&] { launchSweep("sweep_v", firstV, 2, true); }));
     steps.push_back(traceStep('Z', round, [&] { launchVia("via", true); }));
@@ -238,6 +238,35 @@ void Engine::runUntilConverged(std::vector<StepStat>* stats) {
         stepCounts_.download(counts);
         if (counts[0] == 0) return;
     }
+}
+
+KernelTimes Engine::timeKernels(int warmUps, int repeat) {
+    runSchedule(nullptr, 0);
+    DevBuf<int32_t> dist(counters_, dist_.size()), prev(counters_, prev_.size());
+    const auto copy = [](DevBuf<int32_t>& to, const DevBuf<int32_t>& from) {
+        SGR_CUDA(cudaMemcpy(to.get(), from.get(), from.bytes(), cudaMemcpyDeviceToDevice));
+    };
+    copy(dist, dist_);
+    copy(prev, prev_);
+
+    const int firstH = firstLayer(false), firstV = firstLayer(true);
+    KernelTimes times;
+    for (int i = -warmUps; i < repeat; ++i) {
+        const auto time = [&](std::vector<double>& to, const auto& launch) {
+            copy(dist_, dist);
+            copy(prev_, prev);
+            const double us = microsOf(launch);
+            if (i >= 0) to.push_back(us);
+        };
+        time(times.reset, [&] { launchReset(); });
+        time(times.via, [&] { launchVia("via", false); });
+        time(times.sweepH, [&] { launchSweep("sweep_h", firstH, 2, false); });
+        time(times.sweepV, [&] { launchSweep("sweep_v", firstV, 2, false); });
+        // these change nothing
+        time(times.refH, [&] { launchReference(firstH, 2); });
+        time(times.refV, [&] { launchReference(firstV, 2); });
+    }
+    return times;
 }
 
 void Engine::downloadDist(std::vector<int32_t>& dist) const { dist_.download(dist); }

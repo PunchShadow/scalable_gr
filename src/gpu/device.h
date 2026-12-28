@@ -26,6 +26,9 @@ void checkCuda(int error, const char* call);
 // checkCuda for the launch that was just made.
 void checkLaunch(const char* name);
 
+// The PCI address of a device, under which nvidia-smi knows it as well.
+std::string pciBusId(int device);
+
 // Runs a CUDA API call and throws with its text if it fails.
 #define SGR_CUDA(...) ::sgr::checkCuda(__VA_ARGS__, #__VA_ARGS__)
 

@@ -43,12 +43,6 @@ void requireAllSteps(std::size_t ran, const BatchDump& dump) {
                        std::to_string(stored));
 }
 
-std::vector<const RerouteTask*> pointersTo(const std::vector<RerouteTask>& tasks) {
-    std::vector<const RerouteTask*> pointers;
-    for (const RerouteTask& task : tasks) pointers.push_back(&task);
-    return pointers;
-}
-
 std::string hex(uint64_t value) {
     char text[17];
     std::snprintf(text, sizeof text, "%016llx", static_cast<unsigned long long>(value));
@@ -72,7 +66,7 @@ void requireSamePath(std::size_t step, int net, const std::vector<cell_t>& store
 void verify(Engine& engine, const BatchDump& dump) {
     std::vector<int32_t> dist;
     std::size_t step = 0, next = 0;
-    engine.beginBatch(pointersTo(dump.tasks));
+    engine.beginBatch(tasksOf(dump));
     for (; !engine.batchDone(); ++step) {
         // the paths up to here are the stored ones, so there are as many steps
         const std::vector<AttachOutcome> outcomes = engine.attachStep(nullptr, [&] {
@@ -97,7 +91,7 @@ void checkCpu(Engine& engine, const BatchDump& dump) {
     std::vector<char> finished;
     for (const RerouteTask& task : dump.tasks) finished.push_back(task.terms.size() == 1);
     std::size_t step = 0, netSteps = 0;
-    engine.beginBatch(pointersTo(dump.tasks));
+    engine.beginBatch(tasksOf(dump));
     for (; !engine.batchDone(); ++step) {
         std::vector<int32_t> before, dist, prev;
         engine.downloadDist(before);
@@ -119,7 +113,7 @@ void checkCpu(Engine& engine, const BatchDump& dump) {
 
 // The JSON of the times. Each covers beginBatch to the end of the last attachment step.
 std::string repeat(Engine& engine, const BatchDump& dump, int count) {
-    const std::vector<const RerouteTask*> tasks = pointersTo(dump.tasks);
+    const std::vector<const RerouteTask*> tasks = tasksOf(dump);
     std::vector<double> wall;
     std::size_t steps = 0;  // of each repetition
     engine.synchronize();

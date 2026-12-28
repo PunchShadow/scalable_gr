@@ -140,6 +140,12 @@ bool pathsFit(const BatchDump& d) {
 
 }  // namespace
 
+std::vector<const RerouteTask*> tasksOf(const BatchDump& dump) {
+    std::vector<const RerouteTask*> tasks;
+    for (const RerouteTask& task : dump.tasks) tasks.push_back(&task);
+    return tasks;
+}
+
 uint64_t hashOf(const std::vector<int32_t>& values) {
     const auto* bytes = reinterpret_cast<const unsigned char*>(values.data());
     uint64_t hash = 14695981039346656037ULL;

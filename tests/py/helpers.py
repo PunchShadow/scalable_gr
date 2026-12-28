@@ -59,3 +59,11 @@ def run_replay(dump, *args, gpu=SGR_GPU):
     """The finished process of `scalable-gr replay` on a batch dump."""
     command = [str(CHECK_BIN), "replay", "--dump", str(dump), "--gpu", str(gpu), *map(str, args)]
     return subprocess.run(command, capture_output=True, text=True)
+
+
+def bench_command(dump, out, gpu=SGR_GPU, **opts):
+    """The command line of `scalable-gr bench`, which ends with --out."""
+    command = [str(CHECK_BIN), "bench", "--dump", str(dump)]
+    for key, value in dict(gpu=gpu, **opts).items():
+        command += ["--" + key, str(value)]
+    return command + ["--out", str(out)]

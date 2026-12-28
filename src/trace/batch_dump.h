@@ -25,6 +25,8 @@ struct BatchDump {
     std::vector<std::vector<cell_t>> paths;
 };
 
+std::vector<const RerouteTask*> tasksOf(const BatchDump& dump);  // for Engine::beginBatch
+
 // FNV-1a 64 over the little-endian bytes, as Snapshot::stateHash.
 uint64_t hashOf(const std::vector<int32_t>& values);
 

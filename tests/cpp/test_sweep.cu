@@ -513,6 +513,26 @@ TEST_CASE("a new batch leaves nothing of the previous one") {
     requireSame(download(e), initialField(none));
 }
 
+TEST_CASE("timing kernels leaves the state after the first via step") {
+    std::mt19937 rng(18);
+    for (int m1dir : {0, 1}) {
+        const Case c = randomCase(rng, {5, 300, 290, 304, m1dir}, 0);
+        Engine e(c.g, configOf(c, false));
+        load(e, c);
+        const KernelTimes times = e.timeKernels(2, 3);
+        for (const std::vector<double>* us : {&times.reset, &times.via, &times.sweepH, &times.sweepV,
+                                              &times.refH, &times.refV}) {
+            REQUIRE(us->size() == 3);
+            for (double t : *us) REQUIRE(t > 0);
+        }
+        // the reference kernel ran last and stores into every cell
+        requireSame(download(e), runCpu(c));
+        const Launches& n = e.counters().launches;
+        REQUIRE((n.at("sweep_h") == 5 && n.at("sweep_v") == 5 && n.at("ref") == 10));
+        REQUIRE((n.at("reset") == 1 + 5 && n.at("via") == 1 + 5));
+    }
+}
+
 TEST_CASE("sweep input errors") {
     const Grid g = makeS1().grid;
     Engine e(g, {});
