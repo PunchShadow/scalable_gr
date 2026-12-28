@@ -39,12 +39,9 @@ def _title(summary):
     return f"{summary['design']}, {analyze.router_of(summary)}"
 
 
-def plot_alignment(run_dir, out_png, **allow):
-    """alpha, unfinished nets and step time of the sweeps, in order of execution."""
-    summary, steps, _, _ = analyze.load_run(run_dir, **allow)
-    if steps is None or not len(sweeps := analyze.sweep_rows(steps)):
-        return False
-    gamer = analyze.router_of(summary) == "gamer"
+def alignment_series(steps, gamer):
+    """(x, [(label, values, colour)]) of the alignment plot: the sweeps in at most MAX_POINTS bins."""
+    sweeps = analyze.sweep_rows(steps)
     column = "A_bbox" if gamer else "A"
     n = len(sweeps)
     points = min(n, MAX_POINTS)
@@ -55,12 +52,22 @@ def plot_alignment(run_dir, out_png, **allow):
 
     count = np.bincount(bins, minlength=points)
     x = (np.arange(points) + 0.5) * n / points
-    panels = [
+    return x, [
         ("alpha = sum A_bbox / sum V" if gamer else "alpha = sum A / sum V",
          total(column) / total("V"), BLUE),
-        ("unfinished nets (mean)", total("unfinished_nets") / count, ORANGE),
+        ("unfinished nets (mean)", total(analyze.unfinished_column(sweeps)) / count, ORANGE),
         ("step time, us (mean)", total("step_us") / count, AQUA),
     ]
+
+
+def plot_alignment(run_dir, out_png, **allow):
+    """alpha, unfinished nets and step time of the sweeps, in order of execution."""
+    summary, steps, _, _ = analyze.load_run(run_dir, **allow)
+    if steps is None or not len(sweeps := analyze.sweep_rows(steps)):
+        return False
+    n = len(sweeps)
+    x, panels = alignment_series(sweeps, analyze.router_of(summary) == "gamer")
+    points = len(x)
     fig, axes = _figure(3, 1, sharex=True)
     for axis, (label, values, color) in zip(axes[:, 0], panels):
         axis.plot(x, values, color=color, linewidth=1.2, marker="o" if points < 50 else None)

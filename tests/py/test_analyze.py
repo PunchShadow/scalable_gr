@@ -94,7 +94,7 @@ def test_m06_shares_of_one_run():
     assert out["f_sweep"] == pytest.approx(0.4) and out["f_maze"] == pytest.approx(0.6)
     assert out["f_flow"] == pytest.approx(0.3)
     gamer = analyze.m06_f(s, dict(iter_sec=[5.0, 8e-5], mr_sec=[4e-5]), None)
-    assert gamer["f_sweep"] == pytest.approx(0.5) and gamer["f_maze"] == pytest.approx(0.5)
+    assert gamer["f_sweep"] is None and gamer["f_maze"] == pytest.approx(0.5)
     assert gamer["f_flow"] is None
 
 
@@ -279,3 +279,101 @@ def test_grid_of_a_scalable_gr_run_comes_from_a_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(analyze, "SNAPS", tmp_path)
     assert analyze.find_grid(dict(design="toy")) == dict(L=5, X=12, Y=10, m1dir=0)
     assert analyze.find_grid(dict(design="other")) is None
+
+
+STEP_METRICS = ("m01", "m02", "m03", "m04", "m10", "m11", "m12", "m13", "m14", "m15")
+
+
+def timed_run(tmp_path, gamer):
+    """A timed directory: GAMER's has no CSV file at all, scalable-gr's only lacks steps.csv."""
+    run = toy_run(tmp_path, gamer=gamer)
+    for name in ("steps.csv", "batches.csv", "nets.csv") if gamer else ("steps.csv",):
+        os.remove(os.path.join(run, name))
+    if not gamer:
+        path = os.path.join(run, "summary.json")
+        with open(path) as f:
+            summary = json.load(f)
+        with open(path, "w") as f:
+            json.dump(dict(summary, mode="timed"), f)
+    return run
+
+
+@pytest.mark.parametrize("gamer", [True, False])
+def test_timed_directory(tmp_path, gamer):
+    run = timed_run(tmp_path, gamer)
+    done = cli(run, "--plots")
+    assert done.returncode == 0, done.stderr
+    assert "a GAMER trace" not in done.stdout
+    out = load_strict(run)
+    assert out["mode"] == "timed"
+    for key in STEP_METRICS:
+        assert out[key] is None and out[f"{key}_reason"], key
+    m06 = out["m06"]
+    assert m06["mode"] == "timed" and "note" not in m06
+    assert m06["f_maze"] == pytest.approx(0.5)
+    for key in ("f_sweep", "sweep_share_of_steps"):
+        assert m06[key] is None and "timed" in m06[f"{key}_reason"], key
+    assert out["m08"]["rr_s"] == pytest.approx(1e-3)
+    assert out["m18"]["design_rr_s"] == pytest.approx(1e-3) and "note" not in out["m18"]
+    if gamer:
+        assert m06["f_flow"] == pytest.approx(1e-3)
+        assert out["rows"] == dict(steps=0, batches=None, nets=None)
+        assert out["m07"] is None and "batches.csv" in out["m07_reason"]
+        assert out["m18"]["nets_per_s"] is None
+    else:
+        assert out["m18"]["nets_per_s"] == pytest.approx(2e4)
+
+
+def test_m06_of_trace_runs(tmp_path):
+    for gamer in (True, False):
+        out = analyze.analyze_run(toy_run(tmp_path, gamer=gamer, name=str(gamer)))
+        m06 = out["m06"]
+        assert m06["mode"] == "trace"
+        assert "timed run" in m06["note"] and "sweep_share_of_steps" in m06["note"]
+        assert m06["sweep_share_of_steps"] == 1.0 and m06["f_maze"] == pytest.approx(0.5)
+        assert "timed run" in out["m18"]["note"]
+        if gamer:
+            assert m06["f_sweep"] is None and "counting kernel" in m06["f_sweep_reason"]
+        else:
+            assert m06["f_sweep"] == pytest.approx(40e-6 / 1e-3)
+
+
+def test_m06_share_of_steps_counts_every_step():
+    s = toy()[0]
+    steps = pd.concat([s, s.iloc[[0]].assign(axis="commit", step_us=40.0)])
+    out = analyze.m06_f(steps, dict(variant="full", mode="trace", rr_s=1.0, maze_s=0.5), None)
+    assert out["sweep_share_of_steps"] == pytest.approx(0.5)
+
+
+def test_m08_shares_of_gamer():
+    batches = DataFrame(dict(list_us=[np.nan]))
+    out = analyze.m08_sched(batches, dict(iter_sec=[9.0, 1.0, 1.0], ripup_sec=[0.1, 0.1],
+                                          batch_gen_sec=[0.05]))
+    assert out["rr_s"] == 2.0 and out["ripup_share"] == pytest.approx(0.1)
+    assert out["batching_share"] == pytest.approx(0.025)
+    assert out["boundary_share"] is None and np.isnan(out["list_us"])
+
+
+@pytest.mark.parametrize("wrong", [dict(X=13), dict(Y=50)])
+def test_grid_with_a_wrong_X_or_Y_is_not_used(tmp_path, wrong):
+    run = toy_run(tmp_path)
+    path = os.path.join(run, "summary.json")
+    with open(path) as f:
+        summary = json.load(f)
+    with open(path, "w") as f:
+        json.dump(dict(summary, **wrong), f)
+    out = analyze.analyze_run(run)
+    for key in ("m02", "m11", "m14"):
+        assert out[key] is None and "column V" in out[f"{key}_reason"], key
+    assert out["m03"]["per_B"] is None
+
+
+def test_alignment_plots_the_unfinished_nets_of_the_batch():
+    s = toy()[0]
+    # GAMER writes 1 into unfinished_nets; the count of the batch is in batch_unfinished
+    gamer = s.assign(unfinished_nets=1, batch_unfinished=[2, 1], A_bbox=[24, 12])
+    assert analyze.unfinished_column(gamer) == "batch_unfinished"
+    assert analyze.unfinished_column(s) == "unfinished_nets"
+    assert analyze.unfinished_column(s.assign(batch_unfinished=np.nan)) == "unfinished_nets"
+    x, panels = plots.alignment_series(gamer, gamer=True)
+    assert list(x) == [0.5, 1.5] and list(panels[1][1]) == [2, 1]

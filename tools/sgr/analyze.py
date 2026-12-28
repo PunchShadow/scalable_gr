@@ -134,7 +134,7 @@ def m04_F(steps, column="A"):
 # ---- boxes -------------------------------------------------------------------------------------
 
 def has_boxes(nets):
-    return all(name in nets for name in BOX) and bool(nets["elx"].notna().any())
+    return nets is not None and all(name in nets for name in BOX) and bool(nets["elx"].notna().any())
 
 
 def _layers(grid, axis):
@@ -217,11 +217,17 @@ def tile_L(nets, steps, grid, B):
 
 
 def check_boxes(nets, steps, grid):
-    """Whether the eboxes, the grid and finish_attach give column A back."""
+    """Whether the eboxes, the grid and finish_attach give column A back, and the grid column V.
+
+    A does not depend on the size of the map, which clips L, so V is what checks X and Y.
+    """
     sweeps = sweep_rows(steps)
+    layers = _row_layers(sweeps, grid)
+    if not np.array_equal(layers * (grid["X"] * grid["Y"]), sweeps["V"].to_numpy(float)):
+        return False
     lookup = _Lookup(_batch_keys(nets), nets["finish_attach"].to_numpy(np.int64), _areas(nets))
     area = lookup.at_least(_batch_keys(sweeps), sweeps["attach"].to_numpy(np.int64))
-    return bool(np.array_equal(area * _row_layers(sweeps, grid), sweeps["A"].to_numpy(float)))
+    return bool(np.array_equal(area * layers, sweeps["A"].to_numpy(float)))
 
 
 def owned_volume(nets, steps, grid):
@@ -309,21 +315,55 @@ def m14_beta(nets, steps, grid, sizes=TILE_SIZES):
 
 # ---- times, traffic and scheduling ---------------------------------------------------------------
 
-def m06_f(steps, summary, flow_s):
-    """Replaceable share of R&R (f_sweep, f_maze) and of the whole flow (maze / flow_s).
-
-    All times are of one run. steps is None for a run without steps.csv.
-    """
+def _rr_times(summary):
+    """(rr_s, maze_s) of a run, None where the summary lacks the terms."""
     if "rr_s" in summary:
-        rr, maze = summary["rr_s"], summary.get("maze_s")
-    else:  # GAMER: iter_sec[0] is pattern routing
-        rr = sum(summary.get("iter_sec", [])[1:]) or None
-        maze = sum(summary["mr_sec"]) if "mr_sec" in summary else None
-    sweep = None if steps is None else sweep_rows(steps)["step_us"].sum() / 1e6
-    return dict(f_sweep=None if sweep is None or not rr else sweep / rr,
-                f_maze=None if maze is None or not rr else maze / rr,
-                f_flow=None if maze is None or not flow_s else maze / flow_s,
-                sweep_s=sweep, maze_s=maze, rr_s=rr, flow_s=flow_s)
+        return summary["rr_s"], summary.get("maze_s")
+    # GAMER: iter_sec[0] is pattern routing
+    return (sum(summary.get("iter_sec", [])[1:]) or None,
+            sum(summary["mr_sec"]) if "mr_sec" in summary else None)
+
+
+def m06_f(steps, summary, flow_s):
+    """Share of the part to be replaced: maze stage over R&R (f_maze) and over the flow
+    (f_flow), and the sweeps over the step time (sweep_share_of_steps) and over R&R (f_sweep).
+
+    All times are of one run. steps is None for a timed run, which has no steps.csv. A value
+    that the run cannot give is None with a "<name>_reason".
+    """
+    mode = "timed" if steps is None else summary.get("mode", "trace")
+    rr, maze = _rr_times(summary)
+    out = dict(mode=mode, f_maze=None if maze is None or not rr else maze / rr,
+               f_flow=None if maze is None or not flow_s else maze / flow_s,
+               sweep_share_of_steps=None, f_sweep=None,
+               sweep_s=None, maze_s=maze, rr_s=rr, flow_s=flow_s)
+    if out["f_maze"] is None:
+        out["f_maze_reason"] = "summary.json has no maze and R&R times"
+    if out["f_flow"] is None:
+        out["f_flow_reason"] = "summary.json has no time of the whole flow (--flow-s)"
+    if steps is None:
+        out["sweep_share_of_steps_reason"] = out["f_sweep_reason"] = \
+            "a timed run has no steps.csv"
+    else:
+        sweep = sweep_rows(steps)["step_us"].sum()
+        total = steps["step_us"].sum()
+        out["sweep_s"] = sweep / 1e6
+        if total:
+            out["sweep_share_of_steps"] = sweep / total
+        else:
+            out["sweep_share_of_steps_reason"] = "no step rows"
+        if "rr_s" not in summary:  # GAMER
+            out["f_sweep_reason"] = ("step_us of GAMER excludes its counting kernel, while rr_s "
+                                     "includes it")
+        elif rr:
+            out["f_sweep"] = sweep / 1e6 / rr
+        else:
+            out["f_sweep_reason"] = "summary.json has no R&R time"
+    if mode == "trace":
+        out["note"] = ("The times of a trace run include the instrumentation: take f_maze and "
+                       "f_flow from a timed run of the same combination. An estimate of the sweep "
+                       "share of R&R is f_maze (timed) x sweep_share_of_steps (trace).")
+    return out
 
 
 def _column_sum(table, name):
@@ -361,21 +401,29 @@ def m08_sched(batches, summary):
                    boundary_s=None,
                    batching_s=sum(summary["batch_gen_sec"]) if "batch_gen_sec" in summary else None)
     out["list_us"] = _column_sum(batches, "list_us")
-    rr = summary.get("rr_s")
+    rr = _rr_times(summary)[0]
     for name, seconds in (("ripup", out["ripup_s"]), ("boundary", out["boundary_s"]),
                           ("batching", out["batching_s"]), ("list", out["list_us"] / 1e6)):
         out[f"{name}_share"] = None if seconds is None or not rr else seconds / rr
     out["rr_s"] = rr
-    if rr is None:
-        out["note"] = "no shares: GAMER records no list_us and no boundary stage"
+    if "rr_s" not in summary:
+        out["note"] = "GAMER records no list_us and no boundary stage"
     return out
+
+
+def unfinished_column(steps):
+    """The column with the unfinished nets of the batch.
+
+    It is batch_unfinished where there is one: GAMER writes 1 into unfinished_nets.
+    """
+    if "batch_unfinished" in steps and steps["batch_unfinished"].notna().any():
+        return "batch_unfinished"
+    return "unfinished_nets"
 
 
 def m12_tail(steps, nets):
     """Share of step time with at most ceil(10 %) of the batch's nets unfinished."""
-    column = "unfinished_nets"
-    if "batch_unfinished" in steps and steps["batch_unfinished"].notna().any():
-        column = "batch_unfinished"
+    column = unfinished_column(steps)
     sizes = pd.Series(_batch_keys(nets)).value_counts(sort=False)
     batch_size = sizes.reindex(_batch_keys(steps)).to_numpy(float)
     # integer ceil(n / 10): 0.1 * n in floating point rounds some multiples of ten up
@@ -406,13 +454,20 @@ def m15_reuse(steps, summary):
 
 
 def m18_throughput(batches, summary, steps=None):
-    """Attachments and nets per second of batch wall time; sum_X needs `steps`."""
-    seconds = batches["wall_us"].sum() / 1e6
-    out = dict(attachments_per_s=_divide(batches["attachments"].sum(), seconds),
-               nets_per_s=_divide(batches["nets"].sum(), seconds),
-               batch_wall_us_p50=batches["wall_us"].quantile(0.5),
-               batch_wall_us_p95=batches["wall_us"].quantile(0.95),
-               design_rr_s=summary.get("rr_s", sum(summary.get("iter_sec", [])[1:]) or None))
+    """Attachments and nets per second of batch wall time; sum_X needs `steps`.
+
+    batches is None for a run without batches.csv, which has only design_rr_s.
+    """
+    out = dict(attachments_per_s=None, nets_per_s=None, batch_wall_us_p50=None,
+               batch_wall_us_p95=None, design_rr_s=_rr_times(summary)[0])
+    if batches is None:
+        out["rates_reason"] = "no batches.csv"
+    else:
+        seconds = batches["wall_us"].sum() / 1e6
+        out.update(attachments_per_s=_divide(batches["attachments"].sum(), seconds),
+                   nets_per_s=_divide(batches["nets"].sum(), seconds),
+                   batch_wall_us_p50=batches["wall_us"].quantile(0.5),
+                   batch_wall_us_p95=batches["wall_us"].quantile(0.95))
     if steps is not None:
         out["sum_X"] = sweep_rows(steps)["X"].sum()
         out["x_note"] = _X_NOTE
@@ -475,7 +530,11 @@ _loaded = (None, None)  # one run is kept, so that the plots do not read a large
 
 
 def load_run(run_dir, **allow):
-    """(summary, steps or None, batches, nets) of a run directory; see check_run for `allow`."""
+    """(summary, steps, batches, nets) of a run directory; see check_run for `allow`.
+
+    A file that the run does not have is None: timed runs have no steps.csv, and those of
+    GAMER have no CSV file at all.
+    """
     global _loaded
     summary = check_run(run_dir, **allow)
     run_dir = pathlib.Path(run_dir).resolve()
@@ -484,8 +543,9 @@ def load_run(run_dir, **allow):
     if _loaded[0] != key:
         _loaded = (None, None)  # free the previous one first
         steps = (_read_csv(paths[0], _STEP_TYPES, STEP_COLUMNS) if paths[0].is_file() else None)
-        batches = _read_csv(paths[1], first_columns=BATCH_COLUMNS)
-        nets = _read_csv(paths[2], _NET_TYPES)
+        batches = (_read_csv(paths[1], first_columns=BATCH_COLUMNS) if paths[1].is_file()
+                   else None)
+        nets = _read_csv(paths[2], _NET_TYPES) if paths[2].is_file() else None
         _loaded = (key, (steps, batches, nets))
     return (summary, *_loaded[1])
 
@@ -519,8 +579,9 @@ def analyze_run(run_dir, flow_s=None, **allow):
     gamer = router == "gamer"
     out = dict(design=summary["design"], router=router,
                mode=summary.get("mode", "timed" if steps is None else "trace"),
-               rows=dict(steps=0 if steps is None else len(steps), batches=len(batches),
-                         nets=len(nets)))
+               rows=dict(steps=0 if steps is None else len(steps),
+                         batches=None if batches is None else len(batches),
+                         nets=None if nets is None else len(nets)))
 
     def missing(key, reason):
         out[key], out[f"{key}_reason"] = None, reason
@@ -539,7 +600,10 @@ def analyze_run(run_dir, flow_s=None, **allow):
         if "A_bbox" in sweeps and sweeps["A_bbox"].notna().any():
             out["m04"]["bbox"] = m04_F(sweeps, "A_bbox")
         out["m10"] = m10_delta(sweeps)
-        out["m12"] = m12_tail(steps, nets)
+        if nets is None:
+            missing("m12", "no nets.csv")
+        else:
+            out["m12"] = m12_tail(steps, nets)
         out["m13"] = m13_J(sweeps)
         out["m15"] = m15_reuse(sweeps, summary)
 
@@ -547,23 +611,21 @@ def analyze_run(run_dir, flow_s=None, **allow):
     grid = None if gamer else find_grid(summary)
     no_boxes = (no_steps or
                 ("a GAMER trace has no ebox" if gamer else
+                 "no nets.csv" if nets is None else
                  "nets.csv has no ebox" if not has_boxes(nets) else
                  f"no grid dimensions: no snapshot of {summary['design']} in {SNAPS}"
                  if grid is None else
-                 "the eboxes of nets.csv and the grid do not give column A of steps.csv"
+                 "the eboxes of nets.csv and the grid do not give column A, or the grid does not "
+                "give column V, of steps.csv"
                  if not check_boxes(nets, sweeps, grid) else None))
     if no_boxes:
-        for key in ("m02", "m14"):
+        for key in ("m02", "m11", "m14"):
             missing(key, no_boxes)
     else:
         table = m02_m03(sweeps, nets, grid)
         out["m02"] = dict(per_B=table[["B", "sum_A", "sum_L", "sum_V", "gamma"]])
-        out["m14"] = m14_beta(nets, sweeps, grid)
-    # M11 is of the boxes alone, but needs the grid for the layers
-    if gamer or not has_boxes(nets) or grid is None:
-        missing("m11", no_boxes or "nets.csv has no ebox")
-    else:
         out["m11"] = m11_runs(nets, grid)
+        out["m14"] = m14_beta(nets, sweeps, grid)
 
     # M03 keeps the X ratios when it has no boxes
     if no_steps:
@@ -582,17 +644,23 @@ def analyze_run(run_dir, flow_s=None, **allow):
             out["m03"]["no_owner_share"] = 1 - _divide(owned_volume(nets, sweeps, grid), V)
 
     # M06 has f_maze also without steps
-    out["m06"] = m06_f(sweeps, summary, flow_s if flow_s is not None else _flow_s(summary))
-    if all(out["m06"][name] is None for name in ("f_sweep", "f_maze", "f_flow")):
+    out["m06"] = m06_f(steps, summary, flow_s if flow_s is not None else _flow_s(summary))
+    if all(out["m06"][name] is None
+           for name in ("f_maze", "f_flow", "sweep_share_of_steps", "f_sweep")):
         missing("m06", "summary.json has no R&R times")
 
-    if len(batches):
+    if batches is None:
+        missing("m07", "no batches.csv")
+        out["m18"] = m18_throughput(None, summary, sweeps)
+    elif len(batches):
         out["m07"] = m07_memory(batches, summary)
         out["m18"] = m18_throughput(batches, summary, sweeps)
     else:
         for key in ("m07", "m18"):
             missing(key, "no batches: no net was rerouted")
-    out["m08"] = m08_sched(batches, summary)
+    if out["mode"] == "trace" and out["m18"] is not None:
+        out["m18"]["note"] = "rates of a trace run include the instrumentation; use a timed run"
+    out["m08"] = m08_sched(pd.DataFrame() if batches is None else batches, summary)
 
     missing("m05", "needs the paired G1/G2 runs with active tile lists, which do not exist")
     missing("m09", "quality and correctness are in eval.json, compared by sgr.collect")
@@ -642,6 +710,7 @@ def main(argv=None):
                 print(f"wrote {run_dir / name}")
             else:
                 why = ("a GAMER trace has no boxes" if name != "alignment.png"
+                       and (run_dir / "steps.csv").is_file()
                        and router_of(check_run(run_dir, **allow)) == "gamer"
                        else "no data, see metrics.json")
                 print(f"skipped {name}: {why}")
