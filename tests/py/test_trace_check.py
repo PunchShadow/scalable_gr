@@ -31,6 +31,7 @@ def test_trace_check_rejects_bad_rows(tmp_path):
 
 @pytest.mark.parametrize("counts, expected", [
     (dict(D=-1), "0 <= D"),
+    (dict(X=-1), "0 <= X"),
     (dict(A=101), "A <= L"),
     (dict(V=99), "L <= V"),
     (dict(A=0, D=1), "D == 0 where A == 0"),

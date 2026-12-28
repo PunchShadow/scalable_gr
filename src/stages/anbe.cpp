@@ -202,7 +202,7 @@ AnbeParams loadAnbeParams(const std::string& kvFile) {
         {"theta", [&](const std::string& t) {
              return three(p.theta, 1)(t) && std::all_of(p.theta, p.theta + 3, [](float v) { return v > 0; });
          }},
-        {"kappa", count(p.kappa)},
+        {"kappa", [&](const std::string& t) { return count(p.kappa)(t) && p.kappa <= 1024; }},
         {"rhoStar", [&](const std::string& t) { return number(p.rhoStar)(t) && p.rhoStar > 0; }},
         {"layerWeight", [&](const std::string& t) {
              p.layerWeight.clear();

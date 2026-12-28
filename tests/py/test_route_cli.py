@@ -1,4 +1,5 @@
 """`scalable-gr route`: files, exit codes and a real design."""
+import csv
 import json
 import subprocess
 
@@ -14,7 +15,7 @@ SUMMARY_KEYS = {
     "ovfl_nets_before", "ovfl_nets_after", "ripup_s", "boundary_s", "batching_s", "maze_s", "rr_s",
     "launches", "launches_total", "peak_gpu_bytes", "peak_alloc_bytes", "snapshot_hash", "ripup",
     "boundary", "mode", "gpu", "run_id", "batch_cap", "batch_order",
-    "anbe_params", "ebox_growth",
+    "anbe_params", "ebox_growth", "cost_us", "cost_changed_frac", "traffic_model",
 }
 
 
@@ -36,7 +37,7 @@ def test_route_cli_on_s1(tmp_path):
     assert (summary["run_id"], summary["variant"], summary["init"]) == ('a "b"', "ss", "synth")
     assert (summary["ripup"], summary["boundary"], summary["mode"]) == ("net", "pad=0", "timed")
     assert (summary["rrr_iters"], summary["rounds"], summary["gpu"]) == (1, 5, SGR_GPU)
-    assert (summary["batch_cap"], summary["batch_order"]) == (0, "forward")
+    assert (summary["batch_cap"], summary["batch_order"]) == (0, "reverse")
     assert summary["anbe_params"] is None and summary["ebox_growth"] == 1
     assert summary["launches_total"] == sum(summary["launches"].values()) > 0
     assert len(summary["snapshot_hash"]) == 16 and int(summary["snapshot_hash"], 16) > 0
@@ -46,13 +47,22 @@ def test_route_cli_on_s1(tmp_path):
 
 def test_batch_switches_on_s1(tmp_path):
     path = s1_snap(tmp_path)
-    out = run_route(path, tmp_path / "o", batch_cap=3, batch_order="reverse")
+    out = run_route(path, tmp_path / "o", batch_cap=3, batch_order="forward")
     summary = out["summary"]
-    assert (summary["batch_cap"], summary["batch_order"]) == (3, "reverse")
+    assert (summary["batch_cap"], summary["batch_order"]) == (3, "forward")
     assert summary["max_batch"] <= 3
     assert out["check"]["disconnected"] == []
     one = run_route(path, tmp_path / "one", batch_cap=1)["summary"]
     assert one["max_batch"] == 1 and one["batches"] == 4
+
+
+def test_default_batch_order_is_reverse(tmp_path):
+    path = s1_snap(tmp_path)
+    default = run_route(path, tmp_path / "default", ripup="net", boundary="pad=0")["summary"]
+    run_route(path, tmp_path / "reverse", ripup="net", boundary="pad=0", batch_order="reverse")
+    assert default["batch_order"] == "reverse"
+    solutions = [(tmp_path / d / "solution.sol").read_bytes() for d in ("default", "reverse")]
+    assert solutions[0] == solutions[1]
 
 
 def test_edge_level_ripup_on_s1(tmp_path):
@@ -137,6 +147,7 @@ def test_route_cli_usage_error(tmp_path):
     ("--rrr-iters", "0", "--rrr-iters must be"),
     ("--batch-cap", "-1", "--batch-cap must be"),
     ("--batch-cap", "many", "--batch-cap must be"),
+    ("--anbe-params", "x.kv", "--anbe-params needs --boundary anbe"),
     ("--batch-order", "sideways", "--batch-order must be"),
 ])
 def test_route_cli_bad_values(option, value, message, tmp_path):
@@ -173,6 +184,10 @@ def test_unroutable_net_gives_exit_code_3(tmp_path):
     summary = json.loads((out / "summary.json").read_text())
     assert summary["failed_nets"] == 1 and summary["requeued"] == 4 and summary["attachments"] == 0
     assert run_check(path, out / "solution.sol")["disconnected"] == [0]
+    with open(out / "batches.csv", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["status"] for r in rows] == ["requeued:1"] * 4 + ["failed:1"]
+    assert {r["valid"] for r in rows} == {"0"}
 
 
 @pytest.mark.gpu

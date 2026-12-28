@@ -1,5 +1,5 @@
-// scalable-gr route: rip-up and reroute from a snapshot; writes DIR/solution.sol and
-// DIR/summary.json.
+// scalable-gr route: rip-up and reroute from a snapshot; writes DIR/solution.sol,
+// DIR/summary.json and the trace files of runRouter.
 
 #include <charconv>
 #include <cstdio>

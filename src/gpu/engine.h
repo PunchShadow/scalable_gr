@@ -19,13 +19,21 @@ struct EngineConfig {
     bool trace = false;  // one launch per step, synchronised and counted
 };
 
-// One launch of runSchedule in trace mode.
+// One step in trace mode: a launch of runSchedule, or the selection and backtrace of an
+// attachment together.
 struct StepStat {
     char axis;  // 'R' reset, 'Z' via, 'H', 'V', 'C' commit
-    int round;  // from 0; the reset and the via step before the first round are in round 0
+    int round;  // from 1; 0 for the reset, the via step before the first round and the commit
     int64_t D;     // cells whose dist strictly decreased
     int64_t ties;  // owned cells whose best candidate from another cell equals their dist
     double us;     // from an idle GPU to an idle GPU
+};
+
+// What trace mode learns about one computation of the costs.
+struct CostTrace {
+    double us;  // of the three kernels, from an idle GPU to an idle GPU
+    // Wire edges whose cost is not that of the computation before; none for the first.
+    std::optional<int64_t> changedEdges;
 };
 
 // What one attachment step did for one net of the batch.
@@ -62,7 +70,9 @@ public:
     // Wire costs, via costs and prefix sums of the uploaded state; 3 launches.
     // Cells GGR has no use for hold GGR_INF_COST: in the wire costs layer 0 and the
     // last slot of each row, in the via costs the top layer. Others are at least 1.
-    void computeCosts(const CostParams& params);
+    // Asking for a trace in timed mode is an error; it takes one more launch and keeps the
+    // old costs in dist, so that beginBatch or setSources has to follow.
+    void computeCosts(const CostParams& params, CostTrace* trace = nullptr);
     // Replaces the costs by given ones and rebuilds the prefix sums; for replays.
     void loadCosts(const std::vector<int32_t>& cost, const std::vector<int32_t>& viaCost);
     void downloadCosts(std::vector<int32_t>& cost, std::vector<int32_t>& viaCost) const;
@@ -94,9 +104,12 @@ public:
     // the path of ref::backtrace, and all cells of the terminal and along the path join its
     // routed set. Outcomes come by ascending task. Synchronises once, except for a rare
     // second time when a path has more cells than any before. The demand is not touched.
+    // In trace mode `stats` gets those of the schedule and a commit step.
     std::vector<AttachOutcome> attachStep(std::vector<StepStat>* stats = nullptr);
     // No net has a terminal left to attach, stalled ones aside.
     bool batchDone() const { return unfinishedNets_ == 0; }
+
+    void synchronize() const;  // waits for all launches
 
     const Counters& counters() const { return counters_; }
     // Records the device memory in use, by any process, as cudaMemGetInfo sees it.
@@ -108,6 +121,7 @@ public:
 private:
     void launchCosts(const CostParams& params);  // cost_kernels.cu
     void launchPrefix();                         // cost_kernels.cu
+    void launchCostChanged();  // cost_kernels.cu; adds to stepCounts_
 
     // sweep_kernels.cu; the counting versions add to stepCounts_.
     void launchSetSources(int count);
@@ -139,6 +153,7 @@ private:
     DevBuf<int32_t> wires_, vias_;
     DevBuf<int32_t> cost_, viaCost_;
     DevBuf<int64_t> prefix_;
+    bool hasCosts_ = false;
 
     int owners_ = 0;
     // Owner of each (x, y) or -1, in the row order of both orientations: y*N + x, then

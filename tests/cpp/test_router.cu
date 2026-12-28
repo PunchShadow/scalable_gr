@@ -270,7 +270,11 @@ TEST_CASE("attachment steps equal the CPU reference; paths stay in their ebox") 
             REQUIRE(++steps < mostTerms);
             const auto outcomes = e.attachStep(trace ? &stats : nullptr);
             requireSame(outcomes, cpu.step(b.rounds));
-            if (trace) REQUIRE(stats.size() == 2u + 3u * b.rounds);
+            if (trace) {
+                REQUIRE(stats.size() == 3u + 3u * b.rounds);
+                REQUIRE(stats.back().axis == 'C');  // selection and backtrace
+                REQUIRE(stats.back().us > 0);
+            }
             for (const AttachOutcome& o : outcomes) {
                 attached += o.term >= 0;
                 stalled += o.stalled;
@@ -374,6 +378,8 @@ TEST_CASE("exclusive batches sweep until nothing changes") {
     e.downloadDist(dist, prev);
     REQUIRE((dist == cpu.dist));
     if (trace) {
+        REQUIRE(stats.back().axis == 'C');
+        stats.pop_back();
         REQUIRE(stats.size() % 3 == 2);
         for (std::size_t i = 2; i < stats.size(); i += 3) {
             const bool last = i + 3 == stats.size();
@@ -429,7 +435,7 @@ TEST_CASE("SS routes S1 to a connected, consistent solution") {
     REQUIRE(s.nets_rerouted == 4);
     REQUIRE(s.failed_nets == 0);
     REQUIRE(s.batch_cap == 0);
-    REQUIRE(s.batch_order == "forward");
+    REQUIRE(s.batch_order == "reverse");
     requireRouted(st);
     REQUIRE(st.nets[3].route.wires == stateFromS1().nets[3].route.wires);  // not ripped up
     REQUIRE(st.nets[3].route.vias == stateFromS1().nets[3].route.vias);
@@ -687,7 +693,7 @@ TEST_CASE("the self-check finds nets that are neither connected nor failed") {
     State st = stateFromS1();
     RouterOptions o = opts("net", "pad=0");
     o.batchCap = 1;
-    o.batchOrder = "reverse";  // small boxes first: others follow nets 0 and 1
+    // small boxes come first: others follow nets 0 and 1
     std::set<int> before;  // nets of the earlier batches
     bool swapped = false;
     o.onBatch = [&](const std::vector<const RerouteTask*>& tasks) {
@@ -735,6 +741,8 @@ TEST_CASE("router options are checked") {
     o.boundary = "anbe";
     o.anbeParams = "/none/anbe.kv";
     fails(o, "/none/anbe.kv");
+    o.boundary = "pad=0";
+    fails(o, "--anbe-params needs --boundary anbe");
     o = {};
     o.dumpBatches = {{1, 0}};
     fails(o, "--dump-batch is not available in this build yet");

@@ -49,8 +49,8 @@ State demandAndRoutes(const State& state);
 std::vector<double> reliefFactors(const State& preRipup, const Snapshot& snap,
                                   const std::vector<RerouteTask>& tasks, const AnbeParams& params);
 
-// The score of each side of each task's box, 0 where the relief factor is 0. Of preRipup only the demand and the routes
-// are read; see demandAndRoutes.
+// The score of each side of each task's box, 0 where the relief factor is 0. Of preRipup only
+// the demand and the routes are read; see demandAndRoutes.
 std::vector<Severity> sideSeverity(const State& preRipup, const State& postRipup,
                                    const std::vector<RerouteTask>& tasks, const AnbeParams& params);
 

@@ -25,7 +25,7 @@ constexpr Command COMMANDS[] = {
      "--snapshot S --out DIR [--ripup net|edge] [--boundary pad=K|anbe] [--rrr-iters 1]\n"
      "      [--rounds 5] [--mode timed|trace] [--gpu 0] [--run-id ID] [--variant NAME]\n"
      "      [--anbe-params F] [--dump-batch RR:B,...]\n"
-     "      [--batch-cap 0] [--batch-order forward|reverse]",
+     "      [--batch-cap 0] [--batch-order reverse|forward]",
      sgr::runRoute},
 };
 

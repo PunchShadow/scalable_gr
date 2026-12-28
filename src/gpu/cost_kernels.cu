@@ -117,6 +117,19 @@ __global__ void prefixKernel(const int32_t* cost, int64_t* prefix, int N) {
     }
 }
 
+// Counts the cells where the arrays differ. Each thread sums over cells far apart, so that
+// the atomic additions are few.
+__global__ void costChangedKernel(const int32_t* cost, const int32_t* before, int64_t* count,
+                                  int cells) {
+    const int threads = gridDim.x * blockDim.x;
+    int differ = 0;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < cells; c += threads)
+        differ += cost[c] != before[c];
+    if (differ)
+        atomicAdd(reinterpret_cast<unsigned long long*>(count),
+                  static_cast<unsigned long long>(differ));
+}
+
 }  // namespace
 
 void Engine::launchCosts(const CostParams& p) {
@@ -139,6 +152,13 @@ void Engine::launchPrefix() {
     SGR_LAUNCH(counters_, "cost_prefix",
                prefixKernel<<<(grid_.L - 1) * N, PREFIX_THREADS>>>(cost_.get() + layerSize,
                                                                   prefix_.get() + layerSize, N));
+}
+
+// Cells that are no wire edge always cost GGR_INF_COST and so never count.
+void Engine::launchCostChanged() {
+    SGR_LAUNCH(counters_, "cost_changed",
+               costChangedKernel<<<256, 256>>>(cost_.get(), dist_.get(), stepCounts_.get(),
+                                               grid_.cells()));
 }
 
 }  // namespace sgr

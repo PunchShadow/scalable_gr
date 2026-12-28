@@ -248,7 +248,7 @@ void requireStatsMatch(const Case& c, const std::vector<StepStat>& stats) {
         for (cell_t i = 0; i < c.g.cells(); ++i) decreased += f.dist[i] < before[i];
         REQUIRE(stats[s].axis == axis);
         // the reset and the via step before the first round count as round 0
-        REQUIRE(stats[s].round == (s < 2 ? 0 : static_cast<int>(s - 2) / 3));
+        REQUIRE(stats[s].round == (s < 2 ? 0 : 1 + static_cast<int>(s - 2) / 3));
         REQUIRE(stats[s].D == decreased);
         REQUIRE(stats[s].ties == (axis == 'R' ? 0 : bruteTies(c, owner, before, axis)));
         REQUIRE(stats[s].us > 0);

@@ -192,6 +192,40 @@ TEST_CASE("loadCosts rebuilds the prefix, on rows longer than a block") {
     REQUIRE(e.peakGpuBytes() >= e.counters().peakBytes / 2);
 }
 
+TEST_CASE("trace mode counts the wire costs that differ from the previous ones") {
+    const Snapshot s = makeS1();
+    const Grid& g = s.grid;
+    EngineConfig config;
+    config.trace = true;
+    Engine e(g, config);
+    e.uploadStatic(s);
+    Demand d{s.wires, s.vias};
+    e.uploadDemand(d);
+    const CostParams params = scheduleFor(s, 1, 1);
+    CostTrace trace;
+    e.computeCosts(params, &trace);
+    REQUIRE(trace.us > 0);
+    REQUIRE_FALSE(trace.changedEdges.has_value());  // nothing to compare with
+    e.computeCosts(params, &trace);
+    REQUIRE(trace.changedEdges == 0);
+
+    std::vector<int32_t> before, after, via;
+    e.downloadCosts(before, via);
+    for (int x = 0; x < 6; ++x) d.wires[g.idx(2, x, 5)] = 9;
+    e.uploadDemand(d);
+    e.computeCosts(params, &trace);
+    e.downloadCosts(after, via);
+    int64_t expected = 0;
+    for (cell_t c = 0; c < g.cells(); ++c) expected += before[c] != after[c];
+    REQUIRE(expected > 0);
+    REQUIRE(trace.changedEdges == expected);
+
+    Engine timed(g, {});
+    timed.uploadStatic(s);
+    timed.uploadDemand(d);
+    REQUIRE_THROWS_AS(timed.computeCosts(params, &trace), std::invalid_argument);
+}
+
 TEST_CASE("DevBuf accounting") {
     Counters counters;
     {

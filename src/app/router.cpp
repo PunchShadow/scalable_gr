@@ -18,6 +18,7 @@
 #include "stages/ripup.h"
 #include "stages/rudy.h"
 #include "stages/sr.h"
+#include "trace/trace.h"
 
 namespace sgr {
 namespace {
@@ -28,7 +29,8 @@ public:
     explicit Timer(double& total) : total_(total) {}
     Timer(const Timer&) = delete;
     Timer& operator=(const Timer&) = delete;
-    ~Timer() { total_ += std::chrono::duration<double>(Clock::now() - start_).count(); }
+    ~Timer() { total_ += seconds(); }
+    double seconds() const { return std::chrono::duration<double>(Clock::now() - start_).count(); }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -72,11 +74,20 @@ int64_t overflowCount(const State& state) {
     return std::count(overflow.begin(), overflow.end(), 1);
 }
 
+// The wire edges of the layout, with or without capacity.
+int64_t wireEdgeCount(const Grid& g) {
+    int64_t count = 0;
+    for (int l = 1; l < g.L; ++l) count += int64_t(g.acrossLen(l)) * (g.alongLen(l) - 1);
+    return count;
+}
+
 // One iteration of rip-up and reroute after another on one engine.
 class Router {
 public:
-    Router(State& state, const RouterOptions& options, Engine& engine, RouterSummary& summary)
-        : state_(state), options_(options), engine_(engine), sum_(summary) {}
+    // `trace` may be null.
+    Router(State& state, const RouterOptions& options, Engine& engine, TraceWriter* trace,
+           RouterSummary& summary)
+        : state_(state), options_(options), engine_(engine), trace_(trace), sum_(summary) {}
 
     void iterate(int iter) {
         const Grid& g = state_.snap.grid;
@@ -115,6 +126,7 @@ public:
         sum_.ebox_growth = double(eboxArea_) / boxArea_;
 
         std::vector<RerouteTask> queue = std::move(rip.tasks);
+        BatchId id{iter, 0, 0};
         while (!queue.empty()) {
             std::vector<std::vector<int>> batches;
             {
@@ -128,8 +140,14 @@ public:
             for (const std::vector<int>& batch : batches) {
                 std::vector<RerouteTask*> tasks;
                 for (int i : batch) tasks.push_back(&queue[i]);
-                routeBatch(params, tasks);
+                id.costVersion = sum_.batches;
+                BatchStats stats = routeBatch(params, id, tasks);
+                const std::size_t failedBefore = failed_.size(), retriesBefore = retries.size();
                 collectRetries(tasks, retries);
+                stats.failed = static_cast<int64_t>(failed_.size() - failedBefore);
+                stats.requeued = static_cast<int64_t>(retries.size() - retriesBefore);
+                if (trace_) trace_->batch(id, stats);
+                ++id.batch;
             }
             std::sort(retries.begin(), retries.end(),
                       [](const RerouteTask& a, const RerouteTask& b) { return a.net < b.net; });
@@ -162,25 +180,60 @@ public:
     int64_t failedNets() const { return static_cast<int64_t>(failed_.size()); }
 
 private:
-    // All costs of a batch come from the demand at its start.
-    void routeBatch(const CostParams& params, const std::vector<RerouteTask*>& tasks) {
+    // What nets.csv tells about the course of a net in a batch.
+    struct Progress {
+        int attachments = 0;
+        int lastStep = -1;  // the last attachment step the net took part in
+        bool stalled = false;
+    };
+
+    // All costs of a batch come from the demand at its start. Returns the statistics but for
+    // the unconnected nets. wallUs covers the function; in trace mode that includes the
+    // tracing. listUs is that of beginBatch, which in timed mode also waits for the cost
+    // kernels, since only trace mode synchronises before and after it.
+    BatchStats routeBatch(const CostParams& params, const BatchId& id,
+                          const std::vector<RerouteTask*>& tasks) {
         const std::vector<const RerouteTask*> batch(tasks.begin(), tasks.end());
         if (options_.onBatch) options_.onBatch(batch);
-        engine_.computeCosts(params);
-        engineCall([&] { engine_.beginBatch(batch); });
+        const Grid& g = state_.snap.grid;
+        const bool tracing = options_.mode == "trace";
+        BatchStats result;
+        double wall = 0, list = 0;
+        const Timer wallTimer(wall);
+        const std::map<std::string, uint64_t> launchesBefore = engine_.counters().launches;
+        computeCosts(params);
+        {
+            const Timer timer(list);
+            engineCall([&] { engine_.beginBatch(batch); });
+            if (tracing) engine_.synchronize();
+        }
         engine_.sampleMemory();
         ++sum_.batches;
         sum_.max_batch = std::max(sum_.max_batch, static_cast<int64_t>(tasks.size()));
 
         std::vector<cell_t> wireCells, viaCells;  // whose demand changes
-        std::vector<StepStat> stats;              // trace mode collects them, nothing reads them yet
-        const bool trace = options_.mode == "trace";
-        while (!engine_.batchDone())
-            for (const AttachOutcome& outcome :
-                 engineCall([&] { return engine_.attachStep(trace ? &stats : nullptr); })) {
+        std::vector<StepStat> stats;
+        std::vector<Progress> progress(tasks.size());
+        for (int step = 0; !engine_.batchDone(); ++step) {
+            const std::vector<AttachOutcome> outcomes =
+                engineCall([&] { return engine_.attachStep(tracing ? &stats : nullptr); });
+            if (tracing && trace_) {
+                // those that no earlier step has finished
+                std::vector<const RerouteTask*> unfinished;
+                for (std::size_t i = 0; i < batch.size(); ++i)
+                    if (!progress[i].stalled &&
+                        progress[i].attachments + 1 < static_cast<int>(batch[i]->terms.size()))
+                        unfinished.push_back(batch[i]);
+                for (const StepStat& stat : stats) trace_->step(id, step, stat, g, unfinished);
+            }
+            for (const AttachOutcome& outcome : outcomes) {
+                Progress& net = progress[outcome.task];
+                net.lastStep = step;
+                net.stalled = outcome.stalled;
                 if (outcome.stalled) continue;
-                ++sum_.attachments;
-                const NetRoute added = ref::pathToRoute(state_.snap.grid, outcome.path);
+                ++net.attachments;
+                ++result.attachments;
+                const NetRoute added = ref::pathToRoute(g, outcome.path);
                 applyRoute(state_.demand, added, +1);
                 for (std::size_t i = 0; i < added.wires.size(); i += 2)
                     for (int k = 0; k < added.wires[i + 1]; ++k)
@@ -190,7 +243,33 @@ private:
                 route.wires.insert(route.wires.end(), added.wires.begin(), added.wires.end());
                 route.vias.insert(route.vias.end(), added.vias.begin(), added.vias.end());
             }
+        }
         engine_.updateDemand(state_.demand, wireCells, viaCells);
+
+        sum_.attachments += result.attachments;
+        result.wallUs = wallTimer.seconds() * 1e6;
+        result.listUs = list * 1e6;
+        result.nets = static_cast<int64_t>(tasks.size());
+        result.peakAllocBytes = engine_.peakGpuBytes();
+        std::map<std::string, uint64_t> launches = engine_.counters().launches;
+        for (const auto& [kind, count] : launchesBefore) launches[kind] -= count;
+        result.traffic = trafficOf(g, launches);
+        if (trace_)
+            for (std::size_t i = 0; i < batch.size(); ++i)
+                trace_->net(id, *batch[i], progress[i].attachments, progress[i].lastStep,
+                            progress[i].stalled);
+        return result;
+    }
+
+    void computeCosts(const CostParams& params) {
+        if (options_.mode != "trace") return engine_.computeCosts(params);
+        CostTrace trace;
+        engine_.computeCosts(params, &trace);
+        *sum_.cost_us += trace.us;
+        if (!trace.changedEdges) return;
+        changedShares_ += double(*trace.changedEdges) / wireEdgeCount(state_.snap.grid);
+        ++costPairs_;
+        sum_.cost_changed_frac = changedShares_ / costPairs_;
     }
 
     // Unconnected nets try again from what they have, in a larger box. A net that fails
@@ -214,8 +293,11 @@ private:
     State& state_;
     const RouterOptions& options_;
     Engine& engine_;
+    TraceWriter* trace_;
     RouterSummary& sum_;
     int64_t boxArea_ = 0, eboxArea_ = 0;  // over all tasks so far
+    double changedShares_ = 0;  // over the pairs of consecutive batches
+    int64_t costPairs_ = 0;
     std::vector<int> rerouted_, failed_;  // nets of the last iteration, the former ascending
 };
 
@@ -262,13 +344,15 @@ void checkOptions(const RouterOptions& options) {
     if (options.ripup != "net" && options.ripup != "edge")
         throw std::invalid_argument("--ripup must be net or edge");
     if (options.boundary != "anbe") paddingOf(options.boundary);
+    if (options.boundary != "anbe" && !options.anbeParams.empty())
+        throw std::invalid_argument("--anbe-params needs --boundary anbe");
     if (options.mode != "timed" && options.mode != "trace")
         throw std::invalid_argument("--mode must be timed or trace");
     if (options.rrrIters < 1) throw std::invalid_argument("--rrr-iters must be at least 1");
     if (options.rounds < 1) throw std::invalid_argument("--rounds must be at least 1");
     if (options.batchCap < 0) throw std::invalid_argument("--batch-cap must be at least 0");
     if (options.batchOrder != "reverse" && options.batchOrder != "forward")
-        throw std::invalid_argument("--batch-order must be forward or reverse");
+        throw std::invalid_argument("--batch-order must be reverse or forward");
     if (!options.dumpBatches.empty()) notAvailable("--dump-batch");
 }
 
@@ -304,7 +388,16 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
     engine.uploadStatic(snap);
     engine.uploadDemand(state.demand);  // for the self-check, should there be nothing to do
 
-    Router router(state, options, engine, sum);
+    std::optional<TraceWriter> trace;
+    if (!options.outDir.empty()) {
+        const RunInfo info{options.runId, snap.design + "." + snap.init + "." + options.variant,
+                           snap.design, options.variant, "RTX4090"};
+        trace.emplace(options.outDir, info, config.trace);
+    }
+    if (config.trace) sum.cost_us = 0;
+    sum.traffic_model = trafficModelJson(snap.grid);
+
+    Router router(state, options, engine, trace ? &*trace : nullptr, sum);
     for (int iter = 1; iter <= options.rrrIters; ++iter) {
         {
             const Timer timer(sum.rr_s);
@@ -359,11 +452,19 @@ std::string toJson(const RouterSummary& s) {
     number("batching_s", s.batching_s);
     number("maze_s", s.maze_s);
     number("rr_s", s.rr_s);
+    const auto optional = [&](const char* key, const std::optional<double>& value) {
+        char digits[32];
+        std::snprintf(digits, sizeof digits, "%.9g", value.value_or(0));
+        add(key, value ? digits : "null");
+    };
+    optional("cost_us", s.cost_us);
+    optional("cost_changed_frac", s.cost_changed_frac);
     std::string launches;
     for (const auto& [name, count] : s.launches)
         launches += (launches.empty() ? "" : ", ") + quoted(name) + ": " + std::to_string(count);
     add("launches", "{" + launches + "}");
     number("launches_total", s.launches_total);
+    add("traffic_model", s.traffic_model);
     number("peak_gpu_bytes", s.peak_gpu_bytes);
     number("peak_alloc_bytes", s.peak_alloc_bytes);
     char hash[17];

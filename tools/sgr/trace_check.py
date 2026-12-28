@@ -42,18 +42,19 @@ def _step_errors(row):
     if "NA" in texts:
         return []
     try:
-        V, A, L, _, D = map(int, texts)
+        V, A, L, X, D = map(int, texts)
     except ValueError:
         return [f"V,A,L,X,D = {','.join(texts)}: not an integer"]
-    if 0 <= D <= A <= L <= V:
+    if 0 <= D <= A <= L <= V and X >= 0:
         return []
     rules = [("0 <= D", 0 <= D), ("D <= A", D <= A), ("A <= L", A <= L), ("L <= V", L <= V),
+             ("0 <= X", 0 <= X),
              ("D == 0 where A == 0", A != 0 or D == 0)]
-    return [f"violates {rule} (V={V} A={A} L={L} D={D})" for rule, holds in rules if not holds]
+    return [f"violates {rule} (V={V} A={A} L={L} X={X} D={D})" for rule, holds in rules if not holds]
 
 
 def check_steps(path):
-    """Errors in a steps.csv: header, 0 <= D <= A <= L <= V, and D == 0 where A == 0."""
+    """Errors in a steps.csv: header, 0 <= D <= A <= L <= V, 0 <= X, and D == 0 where A == 0."""
     return _check(path, STEP_COLUMNS, _step_errors)
 
 

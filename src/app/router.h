@@ -23,12 +23,12 @@ struct RouterOptions {
     int rrrIters = 1;
     int rounds = 5;
     int batchCap = 0;  // most tasks in a batch, 0 for no limit
-    std::string batchOrder = "forward";  // as created, or "reverse"
+    std::string batchOrder = "reverse";  // or "forward", as created
     std::string mode = "timed";
     int gpu = 0;
-    std::string outDir;  // not used by runRouter
+    std::string outDir;  // existing directory for the trace files; none are written if empty
     std::string runId, variant;
-    std::string anbeParams;  // file for loadAnbeParams, read if boundary is "anbe"; may be empty
+    std::string anbeParams;  // file for loadAnbeParams, only with boundary "anbe"; may be empty
     std::vector<std::pair<int, int>> dumpBatches;  // (iteration, batch)
     // Called with each batch before it is routed; for tests.
     std::function<void(const std::vector<const RerouteTask*>&)> onBatch;
@@ -55,6 +55,11 @@ struct RouterSummary {
     // connectivity checks. rr_s covers the iterations in full, with the upload of the
     // demand after each rip-up, but not the self-check that follows each of them.
     double ripup_s = 0, boundary_s = 0, batching_s = 0, maze_s = 0, rr_s = 0;
+    // Only in trace mode: the time of the cost kernels from an idle GPU to an idle GPU, and
+    // the mean over consecutive batches of the share of wire edges whose cost differs between
+    // them, which needs two batches.
+    std::optional<double> cost_us, cost_changed_frac;
+    std::string traffic_model;  // JSON, see trafficModelJson
     std::map<std::string, uint64_t> launches;
     uint64_t launches_total = 0;
     uint64_t peak_gpu_bytes = 0;    // of the device, measured as for GAMER
@@ -70,6 +75,8 @@ void checkOptions(const RouterOptions& options);
 // every iteration it checks that the demand of the GPU, of the state and of the routes are
 // the same and that exactly the nets counted as failed are unconnected; throws
 // InternalError if not. Throws std::runtime_error for a bad file of ANBE parameters.
+// Writes batches.csv and nets.csv, and in trace mode steps.csv, to options.outDir; throws
+// std::runtime_error if that fails.
 RouterSummary runRouter(State& state, const RouterOptions& options);
 
 std::string toJson(const RouterSummary& summary);

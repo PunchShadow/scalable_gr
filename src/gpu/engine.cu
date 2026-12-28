@@ -24,6 +24,17 @@ void uploadGrowing(DevBuf<T>& buf, Counters& counters, const std::vector<T>& fro
     detail::copyToDevice(buf.get(), from.data(), from.size() * sizeof(T));
 }
 
+// The time of the launches from an idle GPU to an idle GPU.
+template <class Launch>
+double microsOf(Launch launch) {
+    using Clock = std::chrono::steady_clock;
+    SGR_CUDA(cudaDeviceSynchronize());
+    const Clock::time_point start = Clock::now();
+    launch();
+    SGR_CUDA(cudaDeviceSynchronize());
+    return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+}
+
 }  // namespace
 
 Engine::Engine(const Grid& grid, const EngineConfig& config) : grid_(grid), config_(config) {
@@ -87,11 +98,30 @@ void Engine::updateDemand(const Demand& demand, const std::vector<cell_t>& wireC
     launchDemand(static_cast<int>(wireCells.size()), static_cast<int>(viaCells.size()));
 }
 
-void Engine::computeCosts(const CostParams& params) {
+void Engine::computeCosts(const CostParams& params, CostTrace* trace) {
     if (params.unitShortDiscounted.size() != static_cast<std::size_t>(grid_.L))
         throw std::invalid_argument("unitShortDiscounted needs one value per layer");
-    launchCosts(params);
-    launchPrefix();
+    if (trace && !config_.trace) throw std::invalid_argument("a cost trace needs trace mode");
+    if (trace) {
+        if (hasCosts_)  // dist is free between batches, a buffer of its own would add to the peak
+            SGR_CUDA(cudaMemcpy(dist_.get(), cost_.get(), cost_.bytes(), cudaMemcpyDeviceToDevice));
+        trace->us = microsOf([&] {
+            launchCosts(params);
+            launchPrefix();
+        });
+        trace->changedEdges.reset();
+        if (hasCosts_) {
+            stepCounts_.zero();
+            launchCostChanged();
+            std::vector<int64_t> counts;
+            stepCounts_.download(counts);
+            trace->changedEdges = counts[0];
+        }
+    } else {
+        launchCosts(params);
+        launchPrefix();
+    }
+    hasCosts_ = true;
     sampleMemory();
 }
 
@@ -99,6 +129,7 @@ void Engine::loadCosts(const std::vector<int32_t>& cost, const std::vector<int32
     cost_.upload(cost);
     viaCost_.upload(viaCost);
     launchPrefix();
+    hasCosts_ = true;
 }
 
 void Engine::downloadCosts(std::vector<int32_t>& cost, std::vector<int32_t>& viaCost) const {
@@ -149,13 +180,8 @@ void Engine::setFinished(int owner, bool finished) {
 
 template <class Launch>
 StepStat Engine::traceStep(char axis, int round, Launch launch) {
-    using Clock = std::chrono::steady_clock;
     stepCounts_.zero();
-    SGR_CUDA(cudaDeviceSynchronize());
-    const Clock::time_point start = Clock::now();
-    launch();
-    SGR_CUDA(cudaDeviceSynchronize());
-    const double us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+    const double us = microsOf(launch);
     std::vector<int64_t> counts;
     stepCounts_.download(counts);
     return {axis, round, counts[0], counts[1], us};
@@ -190,7 +216,7 @@ void Engine::runSchedule(std::vector<StepStat>* stats, std::optional<int> rounds
     // the reset only raises dist, so it has nothing to count
     steps.push_back(traceStep('R', 0, [&] { launchReset(); }));
     steps.push_back(traceStep('Z', 0, [&] { launchVia("via", true); }));
-    for (int round = 0; round < count; ++round) traceRound(round, steps);
+    for (int round = 1; round <= count; ++round) traceRound(round, steps);
     if (stats) *stats = std::move(steps);
 }
 
@@ -201,7 +227,7 @@ void Engine::runUntilConverged(std::vector<StepStat>* stats) {
     if (config_.trace) {
         std::vector<StepStat> unused;
         std::vector<StepStat>& steps = stats ? *stats : unused;
-        for (int round = 0; round < MAX_ROUNDS && traceRound(round, steps) > 0; ++round) {}
+        for (int round = 1; round <= MAX_ROUNDS && traceRound(round, steps) > 0; ++round) {}
         return;
     }
     std::vector<int64_t> counts;
@@ -276,18 +302,24 @@ std::vector<AttachOutcome> Engine::attachStep(std::vector<StepStat>* stats) {
     else
         runSchedule(stats);
 
-    launchSelect();
-    for (;;) {
-        const std::size_t size = static_cast<std::size_t>(batchNets_) * (2 + pathSlot_);
-        if (attached_.size() < size) attached_ = PinnedBuf<int32_t>(size + size / 2);
-        launchBacktrace();
-        SGR_CUDA(cudaDeviceSynchronize());
-        const int32_t* lengths = attached_.get() + batchNets_;
-        const int longest = *std::max_element(lengths, lengths + batchNets_);
-        if (longest <= pathSlot_) break;
-        // the walk does not depend on what it has marked, so it can be repeated
-        while (pathSlot_ < longest) pathSlot_ *= 2;
-    }
+    const auto commit = [&] {
+        launchSelect();
+        for (;;) {
+            const std::size_t size = static_cast<std::size_t>(batchNets_) * (2 + pathSlot_);
+            if (attached_.size() < size) attached_ = PinnedBuf<int32_t>(size + size / 2);
+            launchBacktrace();
+            SGR_CUDA(cudaDeviceSynchronize());
+            const int32_t* lengths = attached_.get() + batchNets_;
+            const int longest = *std::max_element(lengths, lengths + batchNets_);
+            if (longest <= pathSlot_) break;
+            // the walk does not depend on what it has marked, so it can be repeated
+            while (pathSlot_ < longest) pathSlot_ *= 2;
+        }
+    };
+    if (stats)
+        stats->push_back(traceStep('C', 0, commit));
+    else
+        commit();
 
     const int32_t *terms = attached_.get(), *lengths = terms + batchNets_;
     const cell_t* paths = lengths + batchNets_;
@@ -306,6 +338,8 @@ std::vector<AttachOutcome> Engine::attachStep(std::vector<StepStat>* stats) {
     }
     return outcomes;
 }
+
+void Engine::synchronize() const { SGR_CUDA(cudaDeviceSynchronize()); }
 
 void Engine::sampleMemory() { peakUsed_ = std::max(peakUsed_, usedDeviceBytes()); }
 
