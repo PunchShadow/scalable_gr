@@ -7,8 +7,8 @@ from eval.json, which the evaluator wrote, times and counts from the router's su
 the timed runs, the dram columns from that of the trace run. A column that does not apply or
 has no run is empty. rr_s is the time of the maze iterations; rr_s_std is the sample standard
 deviation (0 for one run), and rr_s_median, rr_s_min and rr_s_max are over the same timed
-runs; peak_gpu_mb is the largest of the runs, in MiB, and peak_gpu_same is 1 when all of at least
-two timed runs have the same peak, 0 when they differ.
+runs; peak_gpu_mb is the largest of the runs, in MiB. peak_gpu_mb_min and peak_gpu_mb_max are
+over the timed runs too, and empty when there are fewer than two.
 
 Timed runs of a scalable-gr variant must agree in eval.json, nets_rerouted, batches,
 max_batch, launches_total and the solution file; otherwise the nondeterministic column
@@ -42,7 +42,7 @@ COLUMNS = (["design", "init", "router", "n_timed", *QUALITY, "rr_s_mean", "rr_s_
             "peak_gpu_mb", "launches_total", "nondeterministic", *IN_PIN,
             *[f"{name}_mean" for name in STAGES], "attachments", *DRAM, "trace_wall_s",
             "rr_s_median", "rr_s_min", "rr_s_max", "xplace_check", "ovfl_nets_xplace",
-            "empty_route_nets", "peak_gpu_same", "trace_differs"])
+            "empty_route_nets", "peak_gpu_mb_min", "peak_gpu_mb_max", "trace_differs"])
 EST_SHORTS_TOLERANCE = dict(rel_tol=1e-4, abs_tol=1e-6)
 
 
@@ -117,7 +117,7 @@ def row(design, init, router, directory):
         peaks = [run["values"]["peak_gpu_mb"] for run in timed]
         result["peak_gpu_mb"] = max(peaks)
         if len(peaks) > 1:
-            result["peak_gpu_same"] = int(len(set(peaks)) == 1)
+            result.update(peak_gpu_mb_min=min(peaks), peak_gpu_mb_max=max(peaks))
     for name in STAGES:
         result[f"{name}_mean"] = _mean([run["values"].get(name) for run in timed])
     if traces:

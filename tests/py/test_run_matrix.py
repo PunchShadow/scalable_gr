@@ -511,7 +511,7 @@ def test_collect_has_the_median_and_range_of_rr_s(sandbox, monkeypatch):
     assert matrix(routers="full", modes="trace") == 0  # no timed run
     _, rows, _ = table(sandbox)
     names = ["rr_s_median", "rr_s_min", "rr_s_max"]
-    assert collect.COLUMNS[-8:-5] == names  # before the columns of the checks
+    assert collect.COLUMNS[-9:-6] == names  # before the columns of the checks
     assert [float(rows["ss"][name]) for name in names] == [3.0, 2.0, 7.0]
     assert [rows["full"][name] for name in names] == ["", "", ""]
 
@@ -596,14 +596,16 @@ def test_collect_does_not_pass_a_value_that_xplace_lacks(sandbox, monkeypatch):
     assert code == 1 and rows["gamer"]["xplace_check"] == "mismatch: est_shorts"
 
 
-def test_collect_compares_the_peak_of_the_repetitions(sandbox, monkeypatch):
+def test_collect_has_the_range_of_the_peak(sandbox, monkeypatch):
     stub_router(monkeypatch, lambda c, n: {
-        **good_report(c, n), "peak_gpu_bytes": (3 << 20) + (c.rep if c.router == "full" else 0)})
+        **good_report(c, n), "peak_gpu_bytes": (3 + (c.rep if c.router == "full" else 0)) << 20})
     assert matrix(routers="ss,full", repeats="2") == 0
-    assert matrix(routers="ss_sr") == 0  # one run has nothing to agree with
+    assert matrix(routers="ss_sr") == 0  # one run has no range
     code, rows, _ = table(sandbox)
     assert code == 0
-    assert [rows[name]["peak_gpu_same"] for name in ("ss", "full", "ss_sr")] == ["1", "0", ""]
+    names = ("peak_gpu_mb", "peak_gpu_mb_min", "peak_gpu_mb_max")
+    assert [[rows[router][name] for name in names] for router in ("ss", "full", "ss_sr")] == [
+        ["3.0", "3.0", "3.0"], ["5.0", "4.0", "5.0"], ["3.0", "", ""]]
 
 
 @pytest.mark.parametrize("argv", [

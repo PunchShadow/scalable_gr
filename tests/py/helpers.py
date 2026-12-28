@@ -131,7 +131,8 @@ def make_fixture_runs(tmp_path, designs, routers, init="weak", repeats=5, column
                      vias_in_pin=5, nondeterministic=0, attachments=300,
                      rr_s_mean=rr + (repeats - 1) / 2, rr_s_median=rr + (repeats - 1) / 2,
                      rr_s_min=rr, rr_s_max=rr + repeats - 1, empty_route_nets=0, trace_differs=0,
-                     peak_gpu_same=1 if repeats > 1 else "",
+                     **(dict(peak_gpu_mb_min=values["peak_gpu_mb"],
+                             peak_gpu_mb_max=values["peak_gpu_mb"]) if repeats > 1 else {}),
                      **(dict(xplace_check="ok", ovfl_nets_xplace=7) if router == "gamer" else {})),
                 **values))
     with open(tag / "comparison.csv", "w", newline="") as f:

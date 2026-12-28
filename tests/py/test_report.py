@@ -420,21 +420,41 @@ def test_a_trace_of_gamer_with_another_solution_is_named(tmp_path, inputs):
 def test_differences_between_repetitions(tmp_path, inputs):
     tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer", "ss", "full"])
     for router in ("gamer", "ss", "full"):
-        edit_comparison(tag, "ispd18_test5", router, rr_s_min=10.0, rr_s_median=10.2, rr_s_max=10.5)
+        edit_comparison(tag, "ispd18_test5", router, rr_s_min=10.0, rr_s_median=10.0, rr_s_max=10.1)
+
+    def note():
+        return subsection(chapter(report.build(tag, **inputs), 2), "執行時間")
+
+    assert "檢查了 3 個有 2 次以上 timed 執行的組合。" in note()
+    assert "GPU 記憶體峰值的（最大 − 最小）/ 最大：各組合都是 0。沒有組合超過 5%。" in note()
+    # below the limits: only the largest spread is given
+    edit_comparison(tag, "ispd18_test5", "gamer", peak_gpu_mb_min=3628, peak_gpu_mb_max=3756)
+    edit_comparison(tag, "ispd18_test5", "ss", rr_s_max=10.4, peak_gpu_mb_min=199)
+    assert ("/ 最大：最大的是 ispd18_test5/weak/gamer（3,628.0–3,756.0 MiB，3.41%）。"
+            "沒有組合超過 5%。") in note()
+    assert "/ 中位數：最大的是 ispd18_test5/weak/ss（10.00–10.40 s，4%）。沒有組合超過 5%。" in note()
+    # above them
+    edit_comparison(tag, "ispd18_test5", "full", peak_gpu_mb_min=180, rr_s_max=10.6)
+    text = note()
+    assert ("最大的是 ispd18_test5/weak/full（180.0–200.0 MiB，10%）。"
+            "超過 5% 的組合：ispd18_test5/weak/full（180.0–200.0 MiB，10%）。") in text
+    assert "超過 5% 的組合：ispd18_test5/weak/full（10.00–10.60 s，6%）。" in text
+    assert "沒有組合超過" not in text
+
+
+def test_repetitions_without_a_peak_range_are_named(tmp_path, inputs):
+    columns = [c for c in collect.COLUMNS if not c.startswith("peak_gpu_mb_")]
+    tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer"], columns=columns)
     text = subsection(chapter(report.build(tag, **inputs), 2), "執行時間")
-    assert "檢查了 3 個有 2 次以上 timed 執行的組合。" in text
-    assert "峰值不同" not in text and "超過" not in text
-    edit_comparison(tag, "ispd18_test5", "gamer", peak_gpu_same=0)
-    edit_comparison(tag, "ispd18_test5", "ss", rr_s_median=10.0, rr_s_max=10.6)
-    text = subsection(chapter(report.build(tag, **inputs), 2), "執行時間")
-    assert "各次的 GPU 記憶體峰值不同：ispd18_test5/weak/gamer。" in text
-    assert "中位數超過 5%：ispd18_test5/weak/ss（6%）。" in text
+    assert "（沒有 peak_gpu_mb_min、peak_gpu_mb_max 的值：ispd18_test5/weak/gamer）" in text
+    assert "GPU 記憶體峰值的" not in text
 
 
 def test_single_runs_are_not_called_repeatable(tmp_path, inputs):
     tag = make_fixture_runs(tmp_path, ["ispd18_test5"], ["gamer", "full"], repeats=1)
     text = subsection(chapter(report.build(tag, **inputs), 2), "執行時間")
     assert "無法檢查重複執行之間的差異" in text and "檢查了" not in text
+    assert "最大的是" not in text and "沒有組合超過" not in text
 
 
 def test_differences_of_definition_are_beside_their_tables(tmp_path, inputs):

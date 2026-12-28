@@ -22,7 +22,10 @@ CAPPED = ["gamer", "ss", "ss_cap100", "full", "full_cap100"]
 FULL_REPEATS = 5
 MARK = "†"
 FEW = f"{MARK} 重複次數少於 {FULL_REPEATS} 次。"
-RR_SPREAD_LIMIT = 0.05  # (max - min) / median of rr_s above which a combination is named
+# Spread of the timed runs above which a combination is named. The peak is a device-wide figure,
+# with a few MiB of jitter and, for GAMER, allocator steps of 128 MiB.
+RR_SPREAD_LIMIT = 0.05  # (max - min) / median of rr_s
+PEAK_SPREAD_LIMIT = 0.05  # (max - min) / max of the peak memory
 
 # What a column of comparison.csv covers for GAMER and for scalable-gr, where that differs
 DEFINITIONS = {
@@ -389,25 +392,37 @@ def trace_notes(comparison):
 
 
 def repetition_notes(comparison):
-    """Combinations whose timed runs differ in peak memory, or too much in rr_s."""
-    repeated = [row for row in comparison.rows.values() if (num(row, "n_timed") or 0) > 1]
+    """How far the timed runs of a combination are apart in peak memory and in rr_s."""
     if not comparison.rows:
         return ""
+    repeated = [row for row in comparison.rows.values() if (num(row, "n_timed") or 0) > 1]
     if not repeated:
         return bullets(["沒有任何組合有 2 次以上的 timed 執行，無法檢查重複執行之間的差異。"])
     lines = [f"重複執行之間的差異：檢查了 {len(repeated)} 個有 2 次以上 timed 執行的組合。"]
-    if any(num(row, "peak_gpu_same") is None for row in repeated):
-        unknown = [_label(row) for row in repeated if num(row, "peak_gpu_same") is None]
-        lines.append(missing(comparison.path, f"沒有 peak_gpu_same 的值：{'、'.join(unknown)}"))
-    peaks = [_label(row) for row in repeated if num(row, "peak_gpu_same") == 0]
-    if peaks:
-        lines.append(f"各次的 GPU 記憶體峰值不同：{'、'.join(peaks)}。表中的 `peak_gpu_mb` 是最大的一次。")
-    spreads = {_label(row): divide(high - low, rr_median(row)) for row in repeated
-               if None not in (low := num(row, "rr_s_min"), high := num(row, "rr_s_max"))}
-    wide = [f"{label}（{share(spread)}）" for label, spread in spreads.items()
-            if spread is not None and spread > RR_SPREAD_LIMIT]
-    if wide:
-        lines.append(f"`rr_s` 的（最大 − 最小）/ 中位數超過 {share(RR_SPREAD_LIMIT)}：{'、'.join(wide)}。")
+    for title, unit, form, names, base, limit in (
+            ("GPU 記憶體峰值的（最大 − 最小）/ 最大", "MiB", lambda x: f"{x:,.1f}",
+             ("peak_gpu_mb_min", "peak_gpu_mb_max"), lambda row: num(row, "peak_gpu_mb_max"),
+             PEAK_SPREAD_LIMIT),
+            ("`rr_s` 的（最大 − 最小）/ 中位數", "s", seconds, ("rr_s_min", "rr_s_max"), rr_median,
+             RR_SPREAD_LIMIT)):
+        spreads, unknown = [], []
+        for row in repeated:
+            low, high = (num(row, name) for name in names)
+            spread = None if None in (low, high) else divide(high - low, base(row))
+            if spread is None:
+                unknown.append(_label(row))
+            else:
+                spreads.append((spread, f"{_label(row)}（{form(low)}–{form(high)} {unit}，"
+                                        f"{share(spread)}）"))
+        if unknown:
+            lines.append(missing(comparison.path, f"沒有 {'、'.join(names)} 的值：{'、'.join(unknown)}"))
+        if not spreads:
+            continue
+        largest, where = max(spreads, key=lambda found: found[0])
+        wide = [text for spread, text in spreads if spread > limit]
+        lines.append(f"{title}：" + (f"最大的是 {where}。" if largest else "各組合都是 0。")
+                     + (f"超過 {share(limit)} 的組合：{'、'.join(wide)}。" if wide
+                        else f"沒有組合超過 {share(limit)}。"))
     return bullets(lines)
 
 
