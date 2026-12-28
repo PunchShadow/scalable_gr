@@ -3,7 +3,7 @@ import json
 import numpy as np
 import pytest
 
-from helpers import ROOT, is_stale, run_worker
+from helpers import ROOT, is_stale, run_check, run_worker
 from sgr import snapio, weak_gate, xplace_worker
 
 STOCK_DIR = ROOT / "results_old" / "gamer_iccad2019"
@@ -26,12 +26,6 @@ def test_default_unchanged(design, options, tmp_path):
     assert same, "guide file differs from stock"
     # proves that the first case really set no sgr_* parameter
     assert (res["pr_state_hash"] is None) == ("no_sgr_params" in options)
-
-
-def failed_nets(snap):
-    """Nets that need a route but have none (Task 7: replace by `scalable-gr check`)."""
-    empty = (np.diff(snap["netWireOff"]) == 0) & (np.diff(snap["netViaOff"]) == 0)
-    return int(np.sum(empty & (snap["netNoroute"] == 0)))
 
 
 def far_bends(snap):
@@ -79,7 +73,10 @@ def test_weak_modes_route_every_net(mode, tmp_path):
         assert r["pr_ovfl_nets"] > z["pr_ovfl_nets"]
     assert far_bends(a) > 0
     assert (far_bends(b) == 0) == ("nearl" in mode)
-    assert failed_nets(b) <= failed_nets(a)
+    z_check, w_check = run_check(tmp_path / "z.snap"), run_check(tmp_path / "w.snap")
+    assert w_check["pr_failed_nets"] <= z_check["pr_failed_nets"]
+    assert len(w_check["disconnected"]) <= len(z_check["disconnected"])
+    assert w_check["demand_matches_snapshot"] and w_check["ovfl_matches_snapshot"]
 
 
 @pytest.mark.gpu

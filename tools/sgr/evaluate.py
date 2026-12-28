@@ -6,11 +6,15 @@ estimate_num_shorts in src/core/route_force.py, on the tensors built by
 GPURouterTorch.cu). Arrays are flat L*N*N in GGR indexing.
 
 CLI: python -m sgr.evaluate --snapshot S --solution SOL --out eval.json
-     [--xplace-json R.json]
+     [--xplace-json R.json] [--check-bin PATH]
+
+With --check-bin (the scalable-gr executable) the output gains disconnected_nets,
+the number of nets that `scalable-gr check` reports as disconnected.
 Exit codes: 0 ok, 1 differs from Xplace, 2 bad input or output file.
 """
 import argparse
 import json
+import subprocess
 import sys
 
 import numpy as np
@@ -203,12 +207,24 @@ def _read_reference(path):
     return data
 
 
+def _disconnected_nets(check_bin, snapshot, solution):
+    command = [check_bin, "check", "--snapshot", snapshot, "--solution", solution]
+    try:
+        done = subprocess.run(command, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise ValueError(f"exit code {done.returncode}: {done.stderr.strip()}")
+        return len(json.loads(done.stdout)["disconnected"])
+    except (OSError, ValueError, KeyError) as error:
+        raise _BadFile(f"{check_bin}: {error}") from None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m sgr.evaluate", description=__doc__.split("\n")[0])
     parser.add_argument("--snapshot", required=True)
     parser.add_argument("--solution", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--xplace-json", help="Xplace worker result to compare against")
+    parser.add_argument("--check-bin", help="scalable-gr executable, to count disconnected nets")
     args = parser.parse_args(argv)
 
     try:
@@ -217,6 +233,9 @@ def main(argv=None):
         _check_fits(args.solution, snap, sol)
         reference = _load(args.xplace_json, _read_reference) if args.xplace_json else None
         result = evaluate(snap, sol)
+        if args.check_bin:
+            result["disconnected_nets"] = _disconnected_nets(args.check_bin, args.snapshot,
+                                                             args.solution)
         try:
             with open(args.out, "w", encoding="utf-8") as f:
                 json.dump(result, f, indent=2)
