@@ -16,6 +16,8 @@ struct Command {
 
 constexpr Command COMMANDS[] = {
     {"check", "--snapshot S [--solution SOL] [--out J.json]", sgr::runCheck},
+    {"cost-dump", "--snapshot S --ripup net --iter I [--rrr-iters R] [--gpu G] --out F",
+     sgr::runCostDump},
 };
 
 void printUsage() {

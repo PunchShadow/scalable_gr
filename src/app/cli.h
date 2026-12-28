@@ -3,9 +3,11 @@
 // Command line of one subcommand: options of the form --name value.
 
 #include <algorithm>
+#include <charconv>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace sgr {
@@ -33,6 +35,18 @@ inline Options parseOptions(const Args& args, const Args& required, const Args& 
     for (const std::string& name : required)
         if (!options.count(name)) throw UsageError(name + " is required");
     return options;
+}
+
+// The value of an integer option of at least `least`, or `fallback` when it is absent.
+inline int intOption(const Options& options, const std::string& name, int fallback, int least) {
+    const auto it = options.find(name);
+    if (it == options.end()) return fallback;
+    int value = 0;
+    const char *begin = it->second.data(), *end = begin + it->second.size();
+    const auto [stop, error] = std::from_chars(begin, end, value);
+    if (error != std::errc() || stop != end || value < least)
+        throw UsageError(name + " must be an integer of at least " + std::to_string(least));
+    return value;
 }
 
 }  // namespace sgr

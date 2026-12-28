@@ -249,9 +249,13 @@ def main(argv=None):
     except ValueError as error:
         parser.error(str(error))
 
+    if args.dump_cost:
+        args.dump_cost.unlink(missing_ok=True)  # so that a file found later is from this run
     os.chdir(XPLACE_HOME)
     with tempfile.TemporaryDirectory(prefix="sgr_worker_") as tmp:
         result = run(args, pathlib.Path(tmp) / "router.json")
+    if args.dump_cost and not args.dump_cost.is_file():
+        sys.exit(f"no cost dump was written to {args.dump_cost}: no maze batch ran")
     text = json.dumps(result)
     if args.summary_out:
         args.summary_out.write_text(text + "\n", encoding="utf-8")
