@@ -1,0 +1,7 @@
+{
+  "weak_mode": "blind",
+  "rounds": 5,
+  "anbe": {},
+  "route_len_per_pin": 130,
+  "frozen_commit": null
+}

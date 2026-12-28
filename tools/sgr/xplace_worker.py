@@ -4,15 +4,21 @@ Same flow as run_one in run_gamer_iccad2019.py, on work/xplace-meas instead of t
 stock tree. The last line printed is `@@RESULT@@ {json}`; --summary-out gets the
 same JSON.
 
-pr_state_hash is Snapshot::stateHash of the demand after pattern routing as 16 hex
-digits. It is null unless --snapshot-out or --summary-out is given, so that a run
-without output options sets no sgr_* parameter and behaves like stock Xplace.
-t_run_ggr includes the time spent writing the requested files.
+Reported by the router:
+  pr_state_hash          Snapshot::stateHash of the demand after pattern routing, 16 hex digits
+  pr_routed_nets         nets handled by pattern routing
+  pr_ovfl_nets           overflow nets after pattern routing
+  route_buf_overflow     nets whose route was longer than --route-len-per-pin ints per pin in
+                         any iteration; with a limit >= 130 the result is then not trustworthy
+  max_route_len_per_pin  smallest --route-len-per-pin that reports no overflow
+They are null with --no-sgr-params, which sets no sgr_* parameter at all, as stock Xplace.
+t_run_ggr includes hashing the state and writing the requested files.
 """
 import argparse
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,7 +26,48 @@ import time
 SGR = pathlib.Path(__file__).resolve().parents[2]
 XPLACE_HOME = (SGR / "work" / "xplace-meas").resolve()
 DATA_ROOT = SGR.parent / "datasets" / "iccad2019"
+FROZEN = pathlib.Path(__file__).resolve().with_name("frozen.json")
 RESULT_MARK = "@@RESULT@@ "
+WARNING_MARK = "SGR WARNING: "
+INIT_MODES = ("z", "blind", "nearl", "nearl_blind")
+ROUTER_KEYS = ("pr_state_hash", "pr_routed_nets", "pr_ovfl_nets", "route_buf_overflow",
+               "max_route_len_per_pin")
+
+
+def resolve_init(init, frozen=None):
+    """The pattern routing mode; "weak" stands for the weak_mode chosen in frozen.json."""
+    if init != "weak":
+        return init
+    frozen = frozen or FROZEN
+    mode = json.loads(frozen.read_text(encoding="utf-8"))["weak_mode"]
+    if mode is None:
+        raise ValueError(f"--init weak: weak_mode in {frozen} is not set; run sgr.weak_gate first")
+    return mode
+
+
+def launch(design, init="z", rrr_iters=1, gpu=0, timeout=3600, **options):
+    """Run this worker in a subprocess and return its result; its warnings go to stderr.
+
+    Options are the command line ones: route_len_per_pin=200 -> --route-len-per-pin 200,
+    no_sgr_params=True -> --no-sgr-params; None leaves an option out.
+    """
+    cmd = [sys.executable, "-m", "sgr.xplace_worker"]
+    for key, value in dict(design=design, init=init, rrr_iters=rrr_iters, gpu=gpu, **options).items():
+        if value is not None:
+            cmd += ["--" + key.replace("_", "-")] + ([] if value is True else [str(value)])
+    env = dict(os.environ, PYTHONPATH=str(SGR / "tools"))
+    proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", timeout=timeout)
+    lines = proc.stdout.splitlines()
+    for line in lines:
+        if line.startswith(WARNING_MARK):
+            print(line, file=sys.stderr)
+    results = [line for line in lines if line.startswith(RESULT_MARK)]
+    if proc.returncode != 0 or not results:
+        tail = "\n".join(lines[-40:])
+        raise RuntimeError(f"{' '.join(cmd)}\nexit code {proc.returncode}, "
+                           f"{len(results)} result lines; log tail:\n{tail}")
+    return json.loads(results[-1][len(RESULT_MARK):])
 
 
 def check_imports():
@@ -40,7 +87,7 @@ def check_imports():
 
 
 def run(args, router_summary):
-    """Route args.design; `router_summary` is where the router reports, or None."""
+    """Route args.design; `router_summary` is where the router reports."""
     sys.path.insert(0, str(XPLACE_HOME))
     import torch
     from utils import IOParser
@@ -77,11 +124,16 @@ def run(args, router_summary):
         "route_ySize": 0,
         "rrrIters": args.rrr_iters,
     }
-    outputs = {"sgr_snapshot_out": args.snapshot_out, "sgr_solution_out": args.solution_out,
-               "sgr_summary_out": router_summary}
-    outputs = {key: str(path) for key, path in outputs.items() if path}
-    if outputs:
-        gr_params.update(outputs, sgr_design=design)
+    if args.guide_out:
+        gr_params["route_guide"] = str(args.guide_out)
+    if not args.no_sgr_params:
+        gr_params.update(sgr_design=design, sgr_hash_state=True, sgr_init_mode=args.init,
+                         sgr_route_len_per_pin=args.route_len_per_pin,
+                         sgr_summary_out=str(router_summary))
+        if args.snapshot_out:
+            gr_params["sgr_snapshot_out"] = str(args.snapshot_out)
+        if args.solution_out:
+            gr_params["sgr_solution_out"] = str(args.solution_out)
     gpugr.load_gr_params(gr_params)
 
     t0 = time.time()
@@ -100,7 +152,7 @@ def run(args, router_summary):
     gr_wl, gr_vias = calc_gr_wl_via(grdb, routeforce)
     est_shorts = estimate_num_shorts(routeforce, gpdb, cap_map, wire_dmd_map, via_dmd_map)
 
-    router = json.loads(router_summary.read_text()) if router_summary else {}
+    router = {} if args.no_sgr_params else json.loads(router_summary.read_text())
     return {
         "design": design,
         "layers": int(cap_map.shape[0]),
@@ -113,7 +165,7 @@ def run(args, router_summary):
         "t_parse": t_parse,
         "t_grdb": t_grdb,
         "t_run_ggr": t_run_ggr,
-        "pr_state_hash": router.get("pr_state_hash"),
+        **{key: router.get(key) for key in ROUTER_KEYS},
     }
 
 
@@ -123,23 +175,40 @@ def main(argv=None):
     # absolute, because the run changes directory
     path = lambda text: pathlib.Path(text).absolute()  # noqa: E731
     parser.add_argument("--design", required=True)
-    parser.add_argument("--init", choices=["z"], default="z", help="pattern routing mode")
+    parser.add_argument("--init", choices=[*INIT_MODES, "weak"], default="z",
+                        help="pattern routing mode; weak = weak_mode of frozen.json")
     parser.add_argument("--rrr-iters", type=int, default=1, help="maze iterations; 0 = pattern only")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--snapshot-out", type=path, help="state after pattern routing")
     parser.add_argument("--solution-out", type=path, help="final routes")
     parser.add_argument("--summary-out", type=path, help="copy of the result JSON")
+    parser.add_argument("--guide-out", type=path, help="GGR's route guide file")
+    parser.add_argument("--route-len-per-pin", type=int, default=130,
+                        help="route length limit in ints per pin; the buffer is never below 130")
+    parser.add_argument("--no-sgr-params", action="store_true",
+                        help="set no sgr_* parameter, to compare with stock Xplace")
     args = parser.parse_args(argv)
+    if args.no_sgr_params and (args.init != "z" or args.route_len_per_pin != 130
+                               or args.snapshot_out or args.solution_out):
+        parser.error("--no-sgr-params excludes --init, --route-len-per-pin, "
+                     "--snapshot-out and --solution-out")
+    try:
+        args.init = resolve_init(args.init)
+    except ValueError as error:
+        parser.error(str(error))
 
     os.chdir(XPLACE_HOME)
     with tempfile.TemporaryDirectory(prefix="sgr_worker_") as tmp:
-        wants_hash = args.snapshot_out or args.summary_out
-        result = run(args, pathlib.Path(tmp) / "router.json" if wants_hash else None)
+        result = run(args, pathlib.Path(tmp) / "router.json")
     text = json.dumps(result)
     if args.summary_out:
         args.summary_out.write_text(text + "\n", encoding="utf-8")
     sys.stdout.flush()
+    if result["route_buf_overflow"]:
+        print(f"{WARNING_MARK}route buffer overflow: {result['route_buf_overflow']} nets of "
+              f"{args.design} exceed {args.route_len_per_pin} ints per pin; "
+              f"{result['max_route_len_per_pin']} are needed")
     print(RESULT_MARK + text, flush=True)
     return 0
 

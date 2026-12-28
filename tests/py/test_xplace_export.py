@@ -73,11 +73,12 @@ def test_export_matches_stock_and_evaluator(design, tmp_path):
     assert np.array_equal(marks | (empty & (snap["netNoroute"] == 0)), snap["ovflNet"] == 1)
 
 
-def test_default_run_matches_stock():
-    """Without any output option the worker passes no sgr_* parameter."""
-    res = run_worker("ispd19_test3")
-    assert (res["gr_wl"], res["gr_vias"], res["ovfl_nets"]) == STOCK["ispd19_test3"]
-    assert res["pr_state_hash"] is None
+def test_hash_without_snapshot(tmp_path):
+    """A timed run writes no snapshot but still proves which state it started from."""
+    with_snapshot = run_worker("ispd19_test3", rrr_iters=0, snapshot_out=tmp_path / "a.snap")
+    without = run_worker("ispd19_test3", rrr_iters=1)
+    assert without["pr_state_hash"] == with_snapshot["pr_state_hash"]
+    assert int(without["pr_state_hash"], 16) == snapio.state_hash(snapio.read_snapshot(tmp_path / "a.snap"))
 
 
 def test_snapshot_fixture(snap_ispd19_test3_z):

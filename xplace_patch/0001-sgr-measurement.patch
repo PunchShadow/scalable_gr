@@ -1,8 +1,8 @@
 diff --git a/cpp_to_py/gpugr/PyBindCppMain.cpp b/cpp_to_py/gpugr/PyBindCppMain.cpp
-index 23f1be6..3e9519f 100644
+index 23f1be6..39e2184 100644
 --- a/cpp_to_py/gpugr/PyBindCppMain.cpp
 +++ b/cpp_to_py/gpugr/PyBindCppMain.cpp
-@@ -38,6 +38,22 @@ bool loadGRParams(const pybind11::dict& kwargs) {
+@@ -38,6 +38,34 @@ bool loadGRParams(const pybind11::dict& kwargs) {
          gr::grSetting.routeGuideFile = kwargs["route_guide"].cast<std::string>();
      }
  
@@ -22,14 +22,26 @@ index 23f1be6..3e9519f 100644
 +        gr::grSetting.sgrSummaryOut = kwargs["sgr_summary_out"].cast<std::string>();
 +    }
 +
++    if (kwargs.contains("sgr_hash_state")) {
++        gr::grSetting.sgrHashState = kwargs["sgr_hash_state"].cast<bool>();
++    }
++
++    if (kwargs.contains("sgr_init_mode")) {
++        gr::grSetting.sgrInitMode = kwargs["sgr_init_mode"].cast<std::string>();
++    }
++
++    if (kwargs.contains("sgr_route_len_per_pin")) {
++        gr::grSetting.sgrRouteLenPerPin = kwargs["sgr_route_len_per_pin"].cast<int>();
++    }
++
      return true;
  }
  
 diff --git a/cpp_to_py/gpugr/db/GRSetting.cpp b/cpp_to_py/gpugr/db/GRSetting.cpp
-index d6c90c6..a7f20ef 100644
+index d6c90c6..4fa40c8 100644
 --- a/cpp_to_py/gpugr/db/GRSetting.cpp
 +++ b/cpp_to_py/gpugr/db/GRSetting.cpp
-@@ -12,6 +12,11 @@ void GRSetting::reset() {
+@@ -12,6 +12,14 @@ void GRSetting::reset() {
      rrrIters = 0;
  
      routeGuideFile = ""; 
@@ -38,14 +50,17 @@ index d6c90c6..a7f20ef 100644
 +    sgrSnapshotOut = "";
 +    sgrSolutionOut = "";
 +    sgrSummaryOut = "";
++    sgrHashState = false;
++    sgrInitMode = "z";
++    sgrRouteLenPerPin = 130;
  }
  
  GRSetting grSetting;
 diff --git a/cpp_to_py/gpugr/db/GRSetting.h b/cpp_to_py/gpugr/db/GRSetting.h
-index b1a5c3a..a636d25 100644
+index b1a5c3a..f69fa48 100644
 --- a/cpp_to_py/gpugr/db/GRSetting.h
 +++ b/cpp_to_py/gpugr/db/GRSetting.h
-@@ -18,6 +18,12 @@ public:
+@@ -18,6 +18,15 @@ public:
  
      std::string routeGuideFile = "";
  
@@ -54,18 +69,108 @@ index b1a5c3a..a636d25 100644
 +    std::string sgrSnapshotOut = "";
 +    std::string sgrSolutionOut = "";
 +    std::string sgrSummaryOut = "";
++    bool sgrHashState = false;             // print the hash of the state after pattern routing
++    std::string sgrInitMode = "z";         // pattern routing: z (stock), blind, nearl, nearl_blind
++    int sgrRouteLenPerPin = 130;           // ints per pin a net's route may use, see GPURouter
 +
      void reset();
  };
  
 diff --git a/cpp_to_py/gpugr/gr/GPURouter.cu b/cpp_to_py/gpugr/gr/GPURouter.cu
-index 1f3d87f..eaa8b5d 100644
+index 1f3d87f..3e799f9 100644
 --- a/cpp_to_py/gpugr/gr/GPURouter.cu
 +++ b/cpp_to_py/gpugr/gr/GPURouter.cu
-@@ -962,4 +962,15 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
+@@ -1,10 +1,12 @@
+ #include "GPURouter.h"
+ #include "InCellUsage.cuh"
+ #include <cstdio>
++#include <limits>
++#include <stdexcept>
+ 
+ namespace gr {
+ 
+-constexpr int MAX_ROUTE_LEN_PER_PIN = 130;   // too large may exceed the maximum GPU memory
++constexpr int MIN_ROUTE_BUF_PER_PIN = 130;   // stock buffer size; too large may exceed the maximum GPU memory
+ 
+ constexpr int INF = 10000000;
+ constexpr int MAX_COST = 10000000;
+@@ -584,6 +586,7 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+         markUnrouteUsage<<<BLOCK_NUMBER(cnt), BLOCK_SIZE>>> (allpins, vias, cnt);
+         cudaDeviceSynchronize();*/
+     }
++    numRoutedNets = netsToRoute.size();
+     std::vector<int> batchSizes;
+     {
+         double t = clock();
+@@ -813,7 +816,7 @@ void GPURouter::route(std::vector<GrNet> &nets, int iter) {
+             prpreparetime += clock() - t;
+             t = clock();
+             //cudaMemcpy(cuda_points, points, offset * sizeof(int), cudaMemcpyHostToDevice);
+-            patternRoute(points, batchSize, costSum, viaCost, dist, prev, wires, vias, routes, gbpoints, gbpinRoutes, X, Y, N, LAYER, DIRECTION);
++            patternRoute(points, batchSize, costSum, viaCost, dist, prev, wires, vias, routes, gbpoints, gbpinRoutes, X, Y, N, LAYER, DIRECTION, patternNearL);
+             
+             prtime += clock() - t;
+         } else {
+@@ -885,10 +888,15 @@ void GPURouter::setFromNets(std::vector<GrNet> &nets, int numPlPin_) {
+     pinNumCPU = new int[NET_NUM];
+     routesOffsetCPU = new int[NET_NUM + 1];
+     routesOffsetCPU[0] = 0;
++    const int64_t bufPerPin = std::max(routeLenPerPin, MIN_ROUTE_BUF_PER_PIN);
+     for(int i = 0; i < NET_NUM; i++) {
+         pinNumCPU[i] = nets[i].getPins().size();
+-        routesOffsetCPU[i + 1] = pinNumCPU[i] * MAX_ROUTE_LEN_PER_PIN + routesOffsetCPU[i];
++        const int64_t end = pinNumCPU[i] * bufPerPin + routesOffsetCPU[i];
++        if(end > std::numeric_limits<int>::max()) throw std::runtime_error("sgr_route_len_per_pin is too large: route offsets exceed int");
++        routesOffsetCPU[i + 1] = end;
+     }
++    maxRouteLen.assign(NET_NUM, 0);
++    routeBufOverflowNets = maxRouteLenPerPin = 0;
+     cudaMallocManaged(&isOverflowNet, NET_NUM * sizeof(int));
+     cudaMalloc(&routes, routesOffsetCPU[NET_NUM] * sizeof(int));
+     cudaMemset(routes, 0, routesOffsetCPU[NET_NUM] * sizeof(int));
+@@ -938,7 +946,7 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
+         std::vector<int> wires, vias;
+         int *routesSub = routesCPU + routesOffsetCPU[netId];
+         mx = std::max(mx, routesSub[0] / pinNumCPU[netId]);
+-        if(routesSub[0] > routesOffsetCPU[netId + 1] - routesOffsetCPU[netId]) {
++        if(routesSub[0] > static_cast<int64_t>(routeLenPerPin) * pinNumCPU[netId]) {
+             num_net_use_too_many_route++;
+             // std::cerr << "ERROR: too many routesSub! Please set MAX_ROUTE_LEN_PER_PIN larger than " << routesSub[0] / pinNumCPU[netId] << std::endl;
+         }
+@@ -957,9 +965,44 @@ void GPURouter::setToNets(std::vector<GrNet> &nets) {
+     logger.info("max routes[0] = %d", mx);
+     if (num_net_use_too_many_route) {
+         std::cerr << "ERROR: there are " << num_net_use_too_many_route << " nets use too many route segments!";
+-        std::cerr << " Please set MAX_ROUTE_LEN_PER_PIN (" << MAX_ROUTE_LEN_PER_PIN << ") larger than " << mx << std::endl;
++        std::cerr << " Please set sgr_route_len_per_pin (" << routeLenPerPin << ") larger than " << mx << std::endl;
+     }
      delete[] routesCPU;
  }
  
++__global__ void gatherRouteLen(int *routeLen, const int *routes, const int *routesOffset, int NET_NUM) {
++    int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if(idx < NET_NUM) routeLen[idx] = routes[routesOffset[idx]];
++}
++
++void GPURouter::recordRouteLen() {
++    int *routeLen = nullptr;
++    std::vector<int> routeLenCPU(NET_NUM);
++    cudaMalloc(&routeLen, NET_NUM * sizeof(int));
++    gatherRouteLen<<<BLOCK_NUMBER(NET_NUM), BLOCK_SIZE>>> (routeLen, routes, routesOffset, NET_NUM);
++    cudaMemcpy(routeLenCPU.data(), routeLen, NET_NUM * sizeof(int), cudaMemcpyDeviceToHost);
++    cudaFree(routeLen);
++
++    routeBufOverflowNets = maxRouteLenPerPin = 0;
++    for(int netId = 0; netId < NET_NUM; netId++) {
++        // routes[0] counts itself; it is 0 for a noroute net and -1 when pattern routing failed
++        maxRouteLen[netId] = std::max(maxRouteLen[netId], routeLenCPU[netId]);
++        const int pins = pinNumCPU[netId];
++        if(pins == 0 || maxRouteLen[netId] == 0) continue;
++        maxRouteLenPerPin = std::max(maxRouteLenPerPin, (maxRouteLen[netId] + pins - 1) / pins);
++        if(maxRouteLen[netId] > static_cast<int64_t>(routeLenPerPin) * pins) routeBufOverflowNets++;
++    }
++}
++
 +void GPURouter::downloadState(std::vector<int> &wiresOut, std::vector<int> &viasOut, std::vector<int> &ovflNet) {
 +    const size_t gridGraphSize = LAYER * N * N;
 +    wiresOut.resize(gridGraphSize);
@@ -80,7 +185,7 @@ index 1f3d87f..eaa8b5d 100644
  }  // namespace gr
 \ No newline at end of file
 diff --git a/cpp_to_py/gpugr/gr/GPURouter.h b/cpp_to_py/gpugr/gr/GPURouter.h
-index ecc73f6..70b4fd4 100644
+index ecc73f6..81148a3 100644
 --- a/cpp_to_py/gpugr/gr/GPURouter.h
 +++ b/cpp_to_py/gpugr/gr/GPURouter.h
 @@ -27,6 +27,8 @@ public:
@@ -92,45 +197,189 @@ index ecc73f6..70b4fd4 100644
      void route(std::vector<GrNet> &nets, int iterleft);
      void setUnitViaMultiplier(float w);
      void setUnitVioCost(std::vector<float>& cost, float discount);
+@@ -34,6 +36,24 @@ public:
+     void setUnitViaCost(float value);
+     void query();
+ 
++    // Weak initial solution: restrict the bends of pattern routing (see cudaPatternRouteParallel).
++    void setPatternNearL(bool value) { patternNearL = value; }
++    // Ints per pin a net's route may use before it is reported as an overflow. The buffer has
++    // max(value, stock 130) ints per pin, so a small value only changes the report. The routing
++    // kernels do not check bounds. Call before setFromNets.
++    void setRouteLenPerPin(int value) { routeLenPerPin = value; }
++    // Record the route length of every net. Called after each iteration, because a later one can
++    // replace a route that was too long but has already overwritten its neighbour.
++    void recordRouteLen();
++    // Nets that exceeded routeLenPerPin * pins in any recorded iteration.
++    int getRouteBufOverflowNets() { return routeBufOverflowNets; }
++    // Smallest routeLenPerPin that would have reported no overflow: max over nets and iterations of
++    // ceil(length / pins). setToNets prints "max routes[0] = mx", the same maximum with floor
++    // instead of ceil and only for the current routes, so mx itself can still be 1 too small.
++    int getMaxRouteLenPerPin() { return maxRouteLenPerPin; }
++    // Nets handled by the last route().
++    int getNumRoutedNets() { return numRoutedNets; }
++
+ public:
+     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> getDemandMap();
+     torch::Tensor getCapacityMap();
+@@ -109,6 +129,11 @@ private:
+ 
+     int numOvflNets = 0;
+ 
++    bool patternNearL = false;
++    int routeLenPerPin = 130;
++    int numRoutedNets = 0, routeBufOverflowNets = 0, maxRouteLenPerPin = 0;
++    std::vector<int> maxRouteLen;  // per net, over the recorded iterations
++
+     const int MAX_BATCH_SIZE = 100, MAX_PIN_SIZE_PER_NET = 500000;
+ 
+     std::vector<std::vector<short>> vis, visLL, visRR;
+diff --git a/cpp_to_py/gpugr/gr/PatternRoute.cu b/cpp_to_py/gpugr/gr/PatternRoute.cu
+index 88f4a32..047875c 100644
+--- a/cpp_to_py/gpugr/gr/PatternRoute.cu
++++ b/cpp_to_py/gpugr/gr/PatternRoute.cu
+@@ -601,7 +601,8 @@ __global__ void cudaPatternRouteParallel(int *map,
+                                          int *gbpinRoutes,
+                                          int LAYER,
+                                          int N,
+-                                         int DIRECTION) {
++                                         int DIRECTION,
++                                         int nearL) {
+     // printf("%d offset %d\n", threadIdx.x, points[threadIdx.x]);
+     gbpoints += gbpoints[blockIdx.x];
+     points += points[blockIdx.x];
+@@ -641,11 +642,14 @@ __global__ void cudaPatternRouteParallel(int *map,
+                         }
+                     }
+                     __syncthreads();
++                    // nearL: the first segment ends 1 cell from the start or 1 cell before the end;
++                    // the other candidates keep the INF set above
++                    const int sgnx = tox > fromx ? 1 : -1, sgny = toy > fromy ? 1 : -1;
+                     for (int i = 1; i < LAYER; i++) {
+                         if ((i & 1) ^ DIRECTION) {
+                             int last = i * N * N + fromx * N + fromy;
+                             for (int b = min(fromy, toy) + threadIdx.x; b <= max(fromy, toy); b += blockDim.x) {
+-                                if (b != fromy) {
++                                if (b != fromy && (!nearL || b == fromy + sgny || b == toy - sgny)) {
+                                     int cur = i * N * N + fromx * N + b;
+                                     int cost = last < cur ? wireCostSum[last] - wireCostSum[cur]
+                                                           : wireCostSum[cur] - wireCostSum[last];
+@@ -656,7 +660,7 @@ __global__ void cudaPatternRouteParallel(int *map,
+                         } else {
+                             int last = i * N * N + fromy * N + fromx;
+                             for (int b = min(fromx, tox) + threadIdx.x; b <= max(fromx, tox); b += blockDim.x) {
+-                                if (b != fromx) {
++                                if (b != fromx && (!nearL || b == fromx + sgnx || b == tox - sgnx)) {
+                                     int cur = i * N * N + fromy * N + b;
+                                     int cost = last < cur ? wireCostSum[last] - wireCostSum[cur]
+                                                           : wireCostSum[cur] - wireCostSum[last];
+@@ -1182,7 +1186,8 @@ void patternRoute(int *points,
+                   int Y,
+                   int N,
+                   int LAYER,
+-                  int DIRECTION) {
++                  int DIRECTION,
++                  int nearL) {
+     // debug = 1;
+     initMap<<<6 * LAYER * N * 2, N / 2>>>(map);
+     // cudaDeviceSynchronize();
+@@ -1196,7 +1201,7 @@ void patternRoute(int *points,
+     // }
+     cudaPatternRouteParallel<<<batchSize, 32>>>(
+         map, points, wireCostSum, viaCost, prev, prev + 10 * LAYER * N * N, 
+-        wires, vias, routes, gbpoints, gbpinRoutes, LAYER, N, DIRECTION);
++        wires, vias, routes, gbpoints, gbpinRoutes, LAYER, N, DIRECTION, nearL);
+ 
+     // cudaPatternRoute<<<batchSize, LAYER>>> (map, points, wireCostSum, viaCost, prev, wires, vias, routes, LAYER, N,
+     // DIRECTION);
+diff --git a/cpp_to_py/gpugr/gr/PatternRoute.h b/cpp_to_py/gpugr/gr/PatternRoute.h
+index 42b7710..7aa6734 100644
+--- a/cpp_to_py/gpugr/gr/PatternRoute.h
++++ b/cpp_to_py/gpugr/gr/PatternRoute.h
+@@ -45,5 +45,6 @@ void patternRoute(int *points,
+                   int Y,
+                   int N,
+                   int LAYER,
+-                  int DIRECTION);
++                  int DIRECTION,
++                  int nearL);
+ }  // namespace gr
+\ No newline at end of file
 diff --git a/cpp_to_py/gpugr/gr/RouteForce.cpp b/cpp_to_py/gpugr/gr/RouteForce.cpp
-index a288ebf..1d76dcc 100644
+index a288ebf..7cd96f1 100644
 --- a/cpp_to_py/gpugr/gr/RouteForce.cpp
 +++ b/cpp_to_py/gpugr/gr/RouteForce.cpp
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,8 @@
  #include "common/db/Database.h"
  #include "io_parser/gp/GPDatabase.h"
  #include "gpugr/db/GRDatabase.h"
 +#include "SgrIO.h"
++#include <stdexcept>
  
  namespace gr {
  
-@@ -57,8 +58,20 @@ void RouteForce::run_ggr() {
+@@ -22,6 +24,16 @@ void RouteForce::run_ggr() {
+     double _unitShortVioCostRaw = 500;
+     double rrrInitVioCostDiscount = 0.1;
+ 
++    // Weak initial solutions for scalable-gr; they change pattern routing (iteration 0) only.
++    const std::string& initMode = grSetting.sgrInitMode;
++    if (initMode != "z" && initMode != "blind" && initMode != "nearl" && initMode != "nearl_blind")
++        throw std::runtime_error("unknown sgr_init_mode: " + initMode);
++    if (grSetting.sgrRouteLenPerPin < 1) throw std::runtime_error("sgr_route_len_per_pin must be positive");
++    const bool blind = initMode == "blind" || initMode == "nearl_blind";  // no wire congestion cost
++    router.setPatternNearL(initMode == "nearl" || initMode == "nearl_blind");
++    router.setRouteLenPerPin(grSetting.sgrRouteLenPerPin);
++    SgrSummary summary;
++
+     router.initialize(grSetting.deviceId,
+                       grdb.nLayers,
+                       grdb.xSize,
+@@ -43,7 +55,7 @@ void RouteForce::run_ggr() {
+     double tot_time = 0;
+     for (int iter = 0; iter < rrrIterLimit; iter++) {
+         router.setLogisticSlope(1 << iter);
+-        router.setUnitVioCost(_unitShortVioCost, 0.1);
++        router.setUnitVioCost(_unitShortVioCost, iter == 0 && blind ? 0.0 : 0.1);
+         if (iter == 0) {
+             router.setUnitViaMultiplier(1);
+         } else {
+@@ -57,8 +69,29 @@ void RouteForce::run_ggr() {
          tot_time += T.elapsed();
          logger.info("##### GPU Routing Iter: %d Time: %.4f #####", iter, T.elapsed());
          // break;
-+        if (iter == 0 && (grSetting.sgrSnapshotOut != "" || grSetting.sgrSummaryOut != "")) {
++        router.recordRouteLen();
++        if (iter == 0) {
++            summary.prRoutedNets = router.getNumRoutedNets();
++            summary.prOvflNets = router.getNumOvflNets();
++        }
++        if (iter == 0 && (grSetting.sgrHashState || grSetting.sgrSnapshotOut != "" || grSetting.sgrSummaryOut != "")) {
 +            SgrState state;
 +            router.downloadState(state.wires, state.vias, state.ovflNet);
-+            const uint64_t hash = state.hash();
-+            logger.info("SGR pr_state_hash=%016lx", hash);
++            summary.prStateHash = state.hash();
++            logger.info("SGR pr_state_hash=%016lx", summary.prStateHash);
 +            if (grSetting.sgrSnapshotOut != "") {
 +                router.setToNets(grdb.grNets);
-+                sgrWriteSnapshot(grSetting.sgrSnapshotOut, grdb, state, "z", _unitViaCost, _unitShortVioCost);
++                sgrWriteSnapshot(grSetting.sgrSnapshotOut, grdb, state, initMode, _unitViaCost, _unitShortVioCost);
 +            }
-+            if (grSetting.sgrSummaryOut != "") sgrWriteSummary(grSetting.sgrSummaryOut, hash);
 +        }
      }
      router.setToNets(grdb.grNets);
 +    if (grSetting.sgrSolutionOut != "") sgrWriteSolution(grSetting.sgrSolutionOut, grdb);
++    if (grSetting.sgrSummaryOut != "") {  // after the last iteration, so that no file is written between two
++        summary.routeBufOverflow = router.getRouteBufOverflowNets();
++        summary.maxRouteLenPerPin = router.getMaxRouteLenPerPin();
++        sgrWriteSummary(grSetting.sgrSummaryOut, summary);
++    }
      logger.info("Total GPU Routing time: %.4f", tot_time);
  
      if (grSetting.routeGuideFile != "") {
 diff --git a/cpp_to_py/gpugr/gr/SgrIO.cpp b/cpp_to_py/gpugr/gr/SgrIO.cpp
 new file mode 100644
-index 0000000..8d729a5
+index 0000000..5e00457
 --- /dev/null
 +++ b/cpp_to_py/gpugr/gr/SgrIO.cpp
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,157 @@
 +#include "SgrIO.h"
 +
 +#include <cstdio>
@@ -276,11 +525,13 @@ index 0000000..8d729a5
 +    sgr::writeContainer(path, "SGRSOL01", sections);
 +}
 +
-+void sgrWriteSummary(const std::string& path, uint64_t prStateHash) {
++void sgrWriteSummary(const std::string& path, const SgrSummary& summary) {
 +    char hash[17];
-+    std::snprintf(hash, sizeof hash, "%016lx", prStateHash);
++    std::snprintf(hash, sizeof hash, "%016lx", summary.prStateHash);
 +    std::ofstream f(path);
-+    f << "{\"pr_state_hash\": \"" << hash << "\"}\n";
++    f << "{\"pr_state_hash\": \"" << hash << "\", \"pr_routed_nets\": " << summary.prRoutedNets
++      << ", \"pr_ovfl_nets\": " << summary.prOvflNets << ", \"route_buf_overflow\": " << summary.routeBufOverflow
++      << ", \"max_route_len_per_pin\": " << summary.maxRouteLenPerPin << "}\n";
 +    f.close();
 +    if (!f) throw std::runtime_error(path + ": write failed");
 +}
@@ -288,10 +539,10 @@ index 0000000..8d729a5
 +}  // namespace gr
 diff --git a/cpp_to_py/gpugr/gr/SgrIO.h b/cpp_to_py/gpugr/gr/SgrIO.h
 new file mode 100644
-index 0000000..fcbdad5
+index 0000000..b7f5c4a
 --- /dev/null
 +++ b/cpp_to_py/gpugr/gr/SgrIO.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,43 @@
 +#pragma once
 +#include <cstdint>
 +#include <string>
@@ -325,6 +576,13 @@ index 0000000..fcbdad5
 +void sgrWriteSolution(const std::string& path, GRDatabase& grdb);
 +
 +// What the router reports to the worker, as JSON.
-+void sgrWriteSummary(const std::string& path, uint64_t prStateHash);
++struct SgrSummary {
++    uint64_t prStateHash = 0;   // SgrState::hash after pattern routing
++    int prRoutedNets = 0;       // nets handled by pattern routing
++    int prOvflNets = 0;         // overflow nets after pattern routing
++    int routeBufOverflow = 0;   // GPURouter::getRouteBufOverflowNets after the last iteration
++    int maxRouteLenPerPin = 0;  // GPURouter::getMaxRouteLenPerPin after the last iteration
++};
++void sgrWriteSummary(const std::string& path, const SgrSummary& summary);
 +
 +}  // namespace gr
