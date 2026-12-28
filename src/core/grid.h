@@ -2,6 +2,13 @@
 
 #include "core/types.h"
 
+// Marks what the kernels use as well.
+#ifdef __CUDACC__
+#define SGR_HD __host__ __device__
+#else
+#define SGR_HD
+#endif
+
 namespace sgr {
 
 // GGR's grid indexing. Storage is L x N x N. On a vertical layer wires run along
@@ -10,9 +17,9 @@ namespace sgr {
 struct Grid {
     int L = 0, X = 0, Y = 0, N = 0, m1dir = 0;
 
-    bool vertical(int l) const { return ((l & 1) ^ m1dir) == 1; }
+    SGR_HD bool vertical(int l) const { return ((l & 1) ^ m1dir) == 1; }
 
-    cell_t idx(int l, int x, int y) const {
+    SGR_HD cell_t idx(int l, int x, int y) const {
         return l * N * N + (vertical(l) ? x * N + y : y * N + x);
     }
 
@@ -27,8 +34,8 @@ struct Grid {
     cell_t up(cell_t c) const { return shift(c, 1); }
     cell_t down(cell_t c) const { return shift(c, -1); }
 
-    int alongLen(int l) const { return vertical(l) ? Y : X; }
-    int acrossLen(int l) const { return vertical(l) ? X : Y; }
+    SGR_HD int alongLen(int l) const { return vertical(l) ? Y : X; }
+    SGR_HD int acrossLen(int l) const { return vertical(l) ? X : Y; }
 
     // Layer >= 1 and both ends inside X x Y.
     bool validEdge(cell_t e) const {
@@ -37,7 +44,7 @@ struct Grid {
         return l >= 1 && e / N % N < acrossLen(l) && e % N + 1 < alongLen(l);
     }
 
-    int cells() const { return L * N * N; }
+    SGR_HD int cells() const { return L * N * N; }
 
 private:
     cell_t shift(cell_t c, int dl) const {

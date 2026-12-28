@@ -69,8 +69,9 @@ void relaxLine(Line& line, const int64_t* pos, int32_t* dist, int32_t* prev) {
 }
 
 // Whether the hop a -> b runs along one row (a wire) rather than a via stack.
+// Layer 0 has no wires.
 bool isWireHop(const Grid& g, cell_t a, cell_t b) {
-    if (a / g.N == b / g.N) return true;  // same layer and row
+    if (a >= g.N * g.N && a / g.N == b / g.N) return true;  // same layer and row
     int al, ax, ay, bl, bx, by;
     g.xyz(a, al, ax, ay);
     g.xyz(b, bl, bx, by);

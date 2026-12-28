@@ -2,6 +2,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
+
 namespace sgr {
 
 void checkCuda(int error, const char* call) {
@@ -24,7 +26,13 @@ void* deviceAlloc(std::size_t bytes) {
     return p;
 }
 
-void deviceFree(void* p) noexcept { cudaFree(p); }
+// Called by destructors, so a failure is reported instead of thrown.
+void deviceFree(void* p) noexcept {
+    const cudaError_t error = cudaFree(p);
+    if (error == cudaSuccess) return;
+    cudaGetLastError();  // clear it, or checkLaunch would blame the next launch
+    std::fprintf(stderr, "cudaFree: %s\n", cudaGetErrorString(error));
+}
 
 void deviceZero(void* p, std::size_t bytes) { SGR_CUDA(cudaMemset(p, 0, bytes)); }
 

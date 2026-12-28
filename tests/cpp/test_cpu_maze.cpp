@@ -44,6 +44,9 @@ struct Maze {
 
 Grid s1Grid() { return makeS1().grid; }
 
+// The other layer orientation, and X == N: a horizontal row ends in storage slot N - 1.
+Grid fullRowGrid() { return {5, 16, 11, 16, 1}; }
+
 // The brief's definition, literally: for every j the best over every i != j,
 // reading only pre-call values; the first (smallest) cell wins a tie. `between`
 // is the cost of getting from position i to position j.
@@ -132,10 +135,10 @@ TEST_CASE("reset clears everything but the sources inside the box") {
 }
 
 TEST_CASE("sweepAlong equals the quadratic definition on random segments") {
-    Maze m(s1Grid());
+    Maze m(GENERATE(s1Grid(), fullRowGrid()));
     const Grid& g = m.g;
     std::mt19937 rng(3);
-    int segments = 0;
+    int segments = 0, atLastSlot = 0;
     for (int trial = 0; trial < 200; ++trial) {
         randomize(m, rng, trial % 2 ? 60 : 10);
         const Box box = randomBox(g, rng);
@@ -155,6 +158,7 @@ TEST_CASE("sweepAlong equals the quadratic definition on random segments") {
                 };
                 bruteLine(cells, between, old, dist, prev);
                 ++segments;
+                atLastSlot += cells.back() % g.N == g.N - 1;
             }
         }
         ref::sweepAlong(g, m.prefix.data(), box, vertical, m.dist.data(), m.prev.data());
@@ -162,6 +166,7 @@ TEST_CASE("sweepAlong equals the quadratic definition on random segments") {
         REQUIRE(m.prev == prev);
     }
     REQUIRE(segments >= 200);
+    REQUIRE((atLastSlot > 0) == (g.X == g.N));
 }
 
 TEST_CASE("viaRelax equals the quadratic definition on random stacks") {
@@ -372,4 +377,17 @@ TEST_CASE("backtrace rejects a broken prev chain") {
     REQUIRE_THROWS_AS(m.trace(a), std::logic_error);  // neither a wire nor a via
     REQUIRE_THROWS_AS(ref::pathToRoute(g, {a, diagonal}), std::logic_error);
     REQUIRE_THROWS_AS(m.costOf({a, diagonal}), std::logic_error);
+}
+
+TEST_CASE("backtrace rejects a wire hop on layer 0") {
+    Maze m(GENERATE(s1Grid(), fullRowGrid()));
+    const Grid& g = m.g;
+    const bool vertical = g.vertical(0);
+    const cell_t a = g.idx(0, 1, 1), b = vertical ? g.idx(0, 1, 4) : g.idx(0, 4, 1);
+    REQUIRE(a / g.N == b / g.N);  // one row, but layer 0 has no wires
+    m.dist[a] = 5;
+    m.prev[a] = b;
+    m.dist[b] = 0;
+    REQUIRE_THROWS_AS(m.trace(a), std::logic_error);
+    REQUIRE_THROWS_AS(ref::pathToRoute(g, {a, b}), std::logic_error);
 }

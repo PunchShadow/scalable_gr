@@ -108,6 +108,27 @@ TEST_CASE("cost rises with usage") {
     requirePrefixMatchesReference(g, c);
 }
 
+TEST_CASE("computeCosts uses the per-layer costs of each call") {
+    const Snapshot s = makeS1();
+    const cell_t overflowed = s.grid.idx(2, 4, 1);
+    CostParams p = scheduleFor(s, 1, 1);
+    const int32_t expected = costsOf(s, {s.wires, s.vias}, p).wire[overflowed];
+
+    Engine e(s.grid, {});
+    e.uploadStatic(s);
+    e.uploadDemand({s.wires, s.vias});
+    e.computeCosts(p);
+    p.unitShortDiscounted[2] = 0;
+    e.computeCosts(p);
+    REQUIRE(download(e).wire[overflowed] == 100);  // wireDist alone
+    p.unitShortDiscounted[2] = 50;
+    e.computeCosts(p);
+    REQUIRE(download(e).wire[overflowed] == expected);
+
+    p.unitShortDiscounted.pop_back();
+    REQUIRE_THROWS_AS(e.computeCosts(p), std::invalid_argument);
+}
+
 TEST_CASE("cells without a GGR cost are GGR_INF_COST and costs are at least 1") {
     Snapshot s = makeS1();
     const Grid& g = s.grid;
@@ -156,6 +177,8 @@ TEST_CASE("loadCosts rebuilds the prefix, on rows longer than a block") {
     e.sampleMemory();
     REQUIRE(e.counters().bytesAllocated == e.counters().peakBytes);
     REQUIRE(e.counters().peakBytes >= 10u * 4 * g.cells());  // 8 arrays of 4 bytes, one of 8
+    // The figure is device-wide: another process that frees or allocates memory on this
+    // GPU during the test disturbs it, hence the generous margin.
     REQUIRE(e.peakGpuBytes() >= e.counters().peakBytes / 2);
 }
 

@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include "gpu/engine.h"
@@ -20,6 +21,11 @@ namespace {
 
 constexpr int COST_THREADS = 512;
 constexpr int PREFIX_THREADS = 256;
+
+// Passed by value: uploading it to a buffer would wait for all queued work.
+struct LayerValues {
+    float v[Engine::MAX_LAYERS];
+};
 
 __device__ __forceinline__ float myExp(float x) { return (1 << min(30, static_cast<int>(x))); }
 
@@ -54,7 +60,7 @@ __device__ __forceinline__ int32_t toCost(float result) {
 
 __global__ void wireCostKernel(int32_t* cost, const float* wireDist, const float* fixed,
                                const float* fixedLength, const int32_t* wires, const int32_t* vias,
-                               const float* capacity, const float* unitShortCost,
+                               const float* capacity, LayerValues unitShortCost,
                                float logisticSlope, int N, int L) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= L * N * N) return;
@@ -65,7 +71,7 @@ __global__ void wireCostKernel(int32_t* cost, const float* wireDist, const float
     const int expectedLen = (fixed[idx] * fixedLength[idx] + wires[idx] * wireDist[idx]) / capacity[idx];
     const float remain = capacity[idx] - (fixed[idx] + wires[idx] + 1 + twoCellsViaUsage(idx, vias, N, L));
     const float result = wireDist[idx] + expectedLen / (1.0 + exp(logisticSlope * remain)) *
-                                             unitShortCost[idx / N / N];
+                                             unitShortCost.v[idx / N / N];
     cost[idx] = toCost(result);
 }
 
@@ -115,11 +121,13 @@ __global__ void prefixKernel(const int32_t* cost, int64_t* prefix, int N) {
 
 void Engine::launchCosts(const CostParams& p) {
     const int N = grid_.N, L = grid_.L;
+    LayerValues unitShort{};
+    std::copy(p.unitShortDiscounted.begin(), p.unitShortDiscounted.end(), unitShort.v);
     const int blocks = (grid_.cells() + COST_THREADS - 1) / COST_THREADS;
     SGR_LAUNCH(counters_, "cost_wire",
                wireCostKernel<<<blocks, COST_THREADS>>>(
                    cost_.get(), wireDist_.get(), fixedUsage_.get(), fixedLength_.get(), wires_.get(),
-                   vias_.get(), capacity_.get(), unitShort_.get(), p.logisticSlope, N, L));
+                   vias_.get(), capacity_.get(), unitShort, p.logisticSlope, N, L));
     SGR_LAUNCH(counters_, "cost_via",
                viaCostKernel<<<blocks, COST_THREADS>>>(
                    viaCost_.get(), wires_.get(), fixedUsage_.get(), capacity_.get(), p.viaMultiplier,
