@@ -1,6 +1,7 @@
 // scalable-gr <subcommand> [options]
-// Exit codes: 0 done, 2 usage, input or output error; of `route` also 3 when nets are
-// left unconnected and 4 for an internal error, such as a failed self-check.
+// Exit codes: 0 done, 2 usage, input or output error; of `ripup-check` also 1 when the
+// demand does not match the routes; of `route` also 3 when nets are left unconnected and 4
+// for an internal error, such as a failed self-check.
 
 #include <cstdio>
 #include <exception>

@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "core/route_graph.h"
+#include "stages/percentile.h"
 
 namespace sgr {
 namespace {
@@ -26,14 +27,8 @@ struct NetWork {
 };
 
 Box pinBox(const Grid& g, const Net& net) {
-    Box box{g.X, g.Y, -1, -1};
-    for (const auto& pin : net.pins)
-        for (cell_t c : pin) {
-            int l, x, y;
-            g.xyz(c, l, x, y);
-            box = {std::min(box.lx, x), std::min(box.ly, y), std::max(box.ux, x),
-                   std::max(box.uy, y)};
-        }
+    Box box = emptyBox(g);
+    for (const auto& pin : net.pins) cover(box, g, pin);
     return box;
 }
 
@@ -121,10 +116,7 @@ double p90Utilisation(const State& state, const Box& box, int l, std::vector<flo
                 scratch.push_back(std::min(1.0f, wireDemand(state.snap, state.demand, e) / c));
         }
     }
-    if (scratch.empty()) return 1;
-    const auto nth = scratch.begin() + ((9 * scratch.size() + 9) / 10 - 1);  // ceil(0.9 n) - 1
-    std::nth_element(scratch.begin(), nth, scratch.end());
-    return *nth;
+    return scratch.empty() ? 1 : percentile(scratch, 0.9f);
 }
 
 // Needs w.p90 of the edge's layer. All other terms use the current demand.
@@ -283,6 +275,10 @@ RipupResult ripupEdgeLevel(State& state, const SrParams& params) {
         if (!w.alive[top.edge]) continue;
         const double now = scoreOf(state, w, w.graph.edges[top.edge].key, params).total;
         if (now <= 0) continue;
+        // Only a score that has fallen goes back into the queue. One that has risen, as when
+        // other removals make room for a detour, keeps the place of its old value until it
+        // comes up. The order depends on the scores and the ties of Later alone, so it is
+        // the same in every run.
         if (now < top.score) {
             top.score = now;
             heap.push(top);
@@ -298,6 +294,9 @@ RipupResult ripupEdgeLevel(State& state, const SrParams& params) {
         const NetRoute before = std::exchange(net.route, w.graph.toRoute(w.alive));
         RerouteTask task;
         task.net = w.net;
+        // Every connected piece left becomes a terminal, also one that contains no pin, such
+        // as a loop whose connections to the pins have all gone: the paper makes a pin of
+        // each preserved component. The router then connects it again.
         resetTerminals(task, g, net);
         if (task.terms.size() < 2) continue;
         task.ebox = task.box;

@@ -24,6 +24,9 @@ State loadState(const std::string& snapshotPath);
 // std::runtime_error, leaving `state` unchanged, when the solution does not fit.
 void setRoutes(State& state, const Solution& solution);
 
+// The demand of the nets' routes, from scratch.
+Demand demandOf(const Grid& g, const std::vector<Net>& nets);
+
 // Per net: the route uses an overflowed wire edge or via, or the net needs a
 // route and its pins are not all connected.
 std::vector<char> overflowNets(const State& state);

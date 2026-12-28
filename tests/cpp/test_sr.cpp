@@ -348,3 +348,79 @@ TEST_CASE("nets the pass does not touch keep their route as written") {
     }
     requireConsistent(st, r);
 }
+
+TEST_CASE("equal scores within a net: the lowest edge goes first") {
+    // Pin M in the middle of a straight net has access points on layers 2 and 3, joined by
+    // eight vias. They press alike on the edges to its left and right and go with the first
+    // branch, after which the other edge is below the target.
+    Net n = straight(1, 9, 4);
+    n.pins.push_back({G.idx(2, 5, 4), G.idx(3, 5, 4)});
+    n.route.vias.insert(n.route.vias.end(), 8, G.idx(2, 5, 4));
+    State st = stateWith({n});
+    const cell_t left = G.idx(2, 4, 4), right = G.idx(2, 5, 4);
+    st.snap.capacity[left] = st.snap.capacity[right] = 3.4f;  // demand 1 + 3, target 1.02
+    REQUIRE(wireOverflow(st.snap, st.demand, right));
+    REQUIRE(srScore(st, 0, left, {}).total > 0);
+    REQUIRE(srScore(st, 0, left, {}).total == srScore(st, 0, right, {}).total);
+    const RipupResult r = ripupEdgeLevel(st, {});
+    REQUIRE(st.nets[0].route.wires == std::vector<int32_t>{right, 4});
+    requireConsistent(st, r);
+}
+
+TEST_CASE("the 90th percentile is that of the start of the pass") {
+    // Net 0 comes first, because of its own edge on layer 1. That relieves the edge `both`,
+    // so that all scores there fall and are looked at again, and the edge `busy`,
+    // which made the second highest utilisation in the box of net 1, the one the percentile
+    // takes. Nets 1 and 2 share the edge `both`; whichever goes first spares the other. With
+    // the percentile of the start net 2 is first, with that of the moment it would be net 1.
+    const cell_t both = G.idx(2, 5, 4), busy = G.idx(2, 9, 4), own = G.idx(1, 11, 6);
+    const auto times = [](Net& n, cell_t e, int count) {
+        for (int i = 1; i < count; ++i) n.route.wires.insert(n.route.wires.end(), {e, 1});
+    };
+    Net bent = straight(2, 11, 4);
+    bent.pins[1] = {pin(11, 9)};
+    bent.route.wires.insert(bent.route.wires.end(), {G.idx(1, 11, 4), 5});
+    bent.route.vias = {pin(2, 4), G.idx(1, 2, 4), G.idx(1, 11, 4), pin(11, 9)};
+    times(bent, busy, 10);
+    times(bent, both, 10);
+    const Net line = straight(0, 11, 4);
+    Net tree = straight(0, 8, 4);
+    tree.pins.push_back({pin(4, 5)});
+    tree.route.wires.insert(tree.route.wires.end(), {G.idx(1, 4, 4), 1});
+    tree.route.vias.insert(tree.route.vias.end(), {G.idx(1, 4, 4), pin(4, 5)});
+    times(tree, both, 5);
+    State st = stateWith({bent, line, tree});
+    st.snap.capacity[both] = 3.5f;  // sixteen uses; the target is 1.05
+    st.snap.capacity[busy] = 11;    // eleven uses: full, without overflow
+    st.snap.fixedUsage[own] = 200;
+    REQUIRE_FALSE(wireOverflow(st.snap, st.demand, busy));
+    REQUIRE(srScore(st, 0, own, {}).total > srScore(st, 1, both, {}).total);
+    REQUIRE(srScore(st, 2, both, {}).total > srScore(st, 1, both, {}).total);
+
+    State later = st;  // without net 0
+    applyRoute(later.demand, later.nets[0].route, -1);
+    REQUIRE(srScore(later, 1, both, {}).total > srScore(later, 2, both, {}).total);
+
+    const RipupResult r = ripupEdgeLevel(st, {});
+    REQUIRE(netIds(r.tasks) == std::vector<int>{0, 2});
+    REQUIRE(st.nets[1].route.wires == line.route.wires);
+    requireConsistent(st, r);
+}
+
+TEST_CASE("a kept piece without a pin becomes a terminal") {
+    // a loop in the middle of a straight net, both of whose connections overflow
+    Net n = straight(1, 9, 4);
+    n.route.wires.insert(n.route.wires.end(),
+                         {G.idx(1, 4, 4), 2, G.idx(1, 6, 4), 2, G.idx(2, 4, 6), 2});
+    n.route.vias.insert(n.route.vias.end(),
+                        {G.idx(1, 4, 4), G.idx(1, 6, 4), G.idx(1, 4, 6), G.idx(1, 6, 6)});
+    State st = stateWith({n});
+    st.snap.capacity[G.idx(2, 2, 4)] = st.snap.capacity[G.idx(2, 7, 4)] = 0.5f;
+    const RipupResult r = ripupEdgeLevel(st, {});
+    REQUIRE(r.rippedWireEdges == 3 + 3);
+    const std::vector<Terminal>& terms = taskOf(r, 0).terms;
+    REQUIRE(terms.size() == 3);
+    REQUIRE(terms[0].cells.size() == 12);  // three cells on each side of the loop
+    for (cell_t c : {pin(1, 4), pin(9, 4)}) REQUIRE_FALSE(holds(terms[0], c));
+    requireConsistent(st, r);
+}

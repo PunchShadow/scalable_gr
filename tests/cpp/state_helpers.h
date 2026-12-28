@@ -23,9 +23,7 @@ inline int edgeIndex(const RouteGraph& rg, cell_t key) {
 
 // The demand of the nets' current routes, from scratch.
 inline Demand rebuildDemand(const State& st) {
-    Demand d{std::vector<int32_t>(st.snap.grid.cells()), std::vector<int32_t>(st.snap.grid.cells())};
-    for (const Net& net : st.nets) applyRoute(d, net.route, +1);
-    return d;
+    return demandOf(st.snap.grid, st.nets);
 }
 
 inline std::vector<int> netIds(const std::vector<RerouteTask>& tasks) {

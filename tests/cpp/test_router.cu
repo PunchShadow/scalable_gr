@@ -468,6 +468,35 @@ TEST_CASE("edge-level rip-up routes S1 to a connected, consistent solution") {
     REQUIRE(st.nets[1].route.wires == stateFromS1().nets[1].route.wires);  // spared
 }
 
+TEST_CASE("adaptive boundaries route S1 in batches of disjoint boxes") {
+    RouterOptions o = opts(GENERATE("net", "edge"), "anbe");
+    INFO(o.ripup);
+    int64_t box = 0, ebox = 0;
+    const auto area = [](const Box& b) { return (b.ux - b.lx + 1) * (b.uy - b.ly + 1); };
+    o.onBatch = [&](const std::vector<const RerouteTask*>& batch) {
+        for (std::size_t i = 0; i < batch.size(); ++i) {
+            const Box &a = batch[i]->ebox, &inner = batch[i]->box;
+            REQUIRE((a.lx <= inner.lx && a.ly <= inner.ly && a.ux >= inner.ux && a.uy >= inner.uy));
+            box += area(inner);
+            ebox += area(a);
+            for (std::size_t j = 0; j < i; ++j) {
+                const Box& b = batch[j]->ebox;
+                REQUIRE((a.ux < b.lx || b.ux < a.lx || a.uy < b.ly || b.uy < a.ly));
+            }
+        }
+    };
+    State st = stateFromS1();
+    const RouterSummary s = runRouter(st, o);
+    REQUIRE(s.failed_nets == 0);
+    REQUIRE(s.requeued == 0);
+    requireRouted(st);
+    REQUIRE(ebox > box);  // the highest severity is above the 90th percentile
+    REQUIRE(s.ebox_growth == Approx(double(ebox) / box));
+    REQUIRE(s.anbe_params.has_value());
+    REQUIRE(s.anbe_params->layerWeight == std::vector<float>{0, 0.5f, 0.5f, 0.5f, 0.5f});
+    REQUIRE(s.boundary_s > 0);
+}
+
 TEST_CASE("edge-level rip-up that leaves nothing to reroute") {
     // a net with a loop, one side of which overflows
     State st = unroutedState({{{1, 4}, {9, 4}}});
@@ -487,7 +516,7 @@ TEST_CASE("edge-level rip-up that leaves nothing to reroute") {
 
 TEST_CASE("deterministic, and the same in trace mode") {
     State first = stateFromS1(), second = stateFromS1(), traced = stateFromS1();
-    RouterOptions o = opts(GENERATE("net", "edge"), "pad=1");
+    RouterOptions o = opts(GENERATE("net", "edge"), GENERATE("pad=1", "anbe"));
     o.rrrIters = 3;
     runRouter(first, o);
     runRouter(second, o);
@@ -697,13 +726,13 @@ TEST_CASE("router options are checked") {
         REQUIRE_THROWS_WITH(runRouter(st, o), Catch::Contains(message));
         requireSameRoutes(st, stateFromS1());
     };
-    fails(opts("net", "anbe"), "--boundary anbe is not available in this build yet");
     fails(opts("all", "pad=0"), "--ripup must be");
     for (const char* boundary : {"pad", "pad=", "pad=-1", "pad=1x", "", "box"})
         fails(opts("net", boundary), "--boundary must be");
     RouterOptions o;
-    o.anbeParams = "f";
-    fails(o, "--anbe-params is not available in this build yet");
+    o.boundary = "anbe";
+    o.anbeParams = "/none/anbe.kv";
+    fails(o, "/none/anbe.kv");
     o = {};
     o.dumpBatches = {{1, 0}};
     fails(o, "--dump-batch is not available in this build yet");

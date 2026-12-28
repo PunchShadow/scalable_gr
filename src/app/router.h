@@ -5,11 +5,13 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/state.h"
+#include "stages/anbe.h"
 #include "stages/ripup.h"
 
 namespace sgr {
@@ -26,7 +28,7 @@ struct RouterOptions {
     int gpu = 0;
     std::string outDir;  // not used by runRouter
     std::string runId, variant;
-    std::string anbeParams;
+    std::string anbeParams;  // file for loadAnbeParams, read if boundary is "anbe"; may be empty
     std::vector<std::pair<int, int>> dumpBatches;  // (iteration, batch)
     // Called with each batch before it is routed; for tests.
     std::function<void(const std::vector<const RerouteTask*>&)> onBatch;
@@ -37,6 +39,7 @@ struct RouterSummary {
     std::string design, init, variant, run_id, ripup, boundary, mode;
     int gpu = 0, rrr_iters = 0, rounds = 0, batch_cap = 0;
     std::string batch_order;
+    std::optional<AnbeParams> anbe_params;  // as used, layerWeight filled in; for "anbe" only
     // Sums over the iterations.
     int64_t nets_rerouted = 0, wire_edges_ripped = 0, vias_ripped = 0;
     int64_t batches = 0, max_batch = 0;
@@ -44,7 +47,11 @@ struct RouterSummary {
     int64_t requeued = 0;     // a net that is requeued twice counts twice
     int64_t failed_nets = 0;  // left unconnected by the last iteration
     int64_t ovfl_nets_before = 0, ovfl_nets_after = 0;
-    // maze_s covers the batch loops: costs, sweeps, attachment, download of the paths and
+    // Area of the eboxes over that of the boxes, summed over all tasks as the boundary stage
+    // leaves them, before any retry; 1 without tasks.
+    double ebox_growth = 1;
+    // boundary_s includes the copy of the state before the rip-up that ANBE needs. maze_s
+    // covers the batch loops: costs, sweeps, attachment, download of the paths and
     // connectivity checks. rr_s covers the iterations in full, with the upload of the
     // demand after each rip-up, but not the self-check that follows each of them.
     double ripup_s = 0, boundary_s = 0, batching_s = 0, maze_s = 0, rr_s = 0;
@@ -62,7 +69,7 @@ void checkOptions(const RouterOptions& options);
 // Reroutes the overflowed nets of `state`, whose routes and demand it updates. After
 // every iteration it checks that the demand of the GPU, of the state and of the routes are
 // the same and that exactly the nets counted as failed are unconnected; throws
-// InternalError if not.
+// InternalError if not. Throws std::runtime_error for a bad file of ANBE parameters.
 RouterSummary runRouter(State& state, const RouterOptions& options);
 
 std::string toJson(const RouterSummary& summary);

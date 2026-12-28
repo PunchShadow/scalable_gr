@@ -14,26 +14,32 @@ void sortUnique(std::vector<cell_t>& cells) {
 }
 
 Box boundingBox(const Grid& g, const std::vector<Terminal>& terms) {
-    Box box{g.X, g.Y, -1, -1};
-    for (const Terminal& term : terms)
-        for (cell_t c : term.cells) {
-            int l, x, y;
-            g.xyz(c, l, x, y);
-            box = {std::min(box.lx, x), std::min(box.ly, y), std::max(box.ux, x),
-                   std::max(box.uy, y)};
-        }
+    Box box = emptyBox(g);
+    for (const Terminal& term : terms) cover(box, g, term.cells);
     return box;
 }
 
 }  // namespace
 
-float wireExcess(const State& state, const NetRoute& route) {
+void cover(Box& box, const Grid& g, const std::vector<cell_t>& cells) {
+    for (cell_t c : cells) {
+        int l, x, y;
+        g.xyz(c, l, x, y);
+        box = {std::min(box.lx, x), std::min(box.ly, y), std::max(box.ux, x), std::max(box.uy, y)};
+    }
+}
+
+std::vector<cell_t> wireEdges(const NetRoute& route) {
     std::vector<cell_t> edges;
     for (std::size_t i = 0; i < route.wires.size(); i += 2)
         for (int k = 0; k < route.wires[i + 1]; ++k) edges.push_back(route.wires[i] + k);
     sortUnique(edges);
+    return edges;
+}
+
+float wireExcess(const State& state, const NetRoute& route) {
     float excess = 0;
-    for (cell_t e : edges)
+    for (cell_t e : wireEdges(route))
         excess += std::max(0.0f, wireDemand(state.snap, state.demand, e) - state.snap.capacity[e]);
     return excess;
 }

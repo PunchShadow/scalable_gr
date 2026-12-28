@@ -1,6 +1,6 @@
 // scalable-gr ripup-check: one rip-up pass on a snapshot's initial routes, without
 // rerouting. Prints its size and time, and whether the demand it leaves is that of the
-// remaining routes.
+// remaining routes; exits with 1 if not.
 
 #include <chrono>
 #include <cstdio>
@@ -25,9 +25,7 @@ int runRipupCheck(const Args& args) {
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
-    const std::size_t cells = state.snap.grid.cells();
-    Demand rebuilt{std::vector<int32_t>(cells), std::vector<int32_t>(cells)};
-    for (const Net& net : state.nets) applyRoute(rebuilt, net.route, +1);
+    const Demand rebuilt = demandOf(state.snap.grid, state.nets);
     const bool matches =
         rebuilt.wires == state.demand.wires && rebuilt.vias == state.demand.vias;
     std::size_t terminals = 0;
@@ -40,7 +38,7 @@ int runRipupCheck(const Args& args) {
                 static_cast<long long>(result.rippedWireEdges),
                 static_cast<long long>(result.rippedVias), seconds, matches ? "true" : "false");
     if (std::fflush(stdout) != 0) throw std::runtime_error("stdout: write failed");
-    return 0;
+    return matches ? 0 : 1;
 }
 
 }  // namespace sgr

@@ -26,10 +26,18 @@ struct RerouteTask {
     float ovflBefore = 0, ovflAfter = 0;
 };
 
+// Grows the box to cover the cells.
+void cover(Box& box, const Grid& g, const std::vector<cell_t>& cells);
+// Covers nothing yet.
+inline Box emptyBox(const Grid& g) { return {g.X, g.Y, -1, -1}; }
+
 struct RipupResult {
     std::vector<RerouteTask> tasks;  // ascending net id
     int64_t rippedWireEdges = 0, rippedVias = 0;
 };
+
+// The distinct wire edges of the route, ascending.
+std::vector<cell_t> wireEdges(const NetRoute& route);
 
 // The overflow on the distinct wire edges of the route, under the state's demand.
 float wireExcess(const State& state, const NetRoute& route);

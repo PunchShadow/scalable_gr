@@ -14,6 +14,7 @@ SUMMARY_KEYS = {
     "ovfl_nets_before", "ovfl_nets_after", "ripup_s", "boundary_s", "batching_s", "maze_s", "rr_s",
     "launches", "launches_total", "peak_gpu_bytes", "peak_alloc_bytes", "snapshot_hash", "ripup",
     "boundary", "mode", "gpu", "run_id", "batch_cap", "batch_order",
+    "anbe_params", "ebox_growth",
 }
 
 
@@ -36,6 +37,7 @@ def test_route_cli_on_s1(tmp_path):
     assert (summary["ripup"], summary["boundary"], summary["mode"]) == ("net", "pad=0", "timed")
     assert (summary["rrr_iters"], summary["rounds"], summary["gpu"]) == (1, 5, SGR_GPU)
     assert (summary["batch_cap"], summary["batch_order"]) == (0, "forward")
+    assert summary["anbe_params"] is None and summary["ebox_growth"] == 1
     assert summary["launches_total"] == sum(summary["launches"].values()) > 0
     assert len(summary["snapshot_hash"]) == 16 and int(summary["snapshot_hash"], 16) > 0
     # the router and the evaluator agree on what is left
@@ -61,6 +63,34 @@ def test_edge_level_ripup_on_s1(tmp_path):
     assert (summary["ripup"], summary["variant"]) == ("edge", "ss_sr")
     assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
     assert summary["nets_rerouted"] == 3 and 0 < summary["wire_edges_ripped"] < 26
+
+
+def test_adaptive_boundary_on_s1(tmp_path):
+    path, params = s1_snap(tmp_path), tmp_path / "anbe.kv"
+    out = run_route(path, tmp_path / "o", ripup="edge", boundary="anbe", variant="full")
+    summary = out["summary"]
+    assert set(summary) == SUMMARY_KEYS
+    assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
+    defaults = {"fTopo": [0.2, 0.5, 1], "pctl": 0.9, "sideStrip": 2, "theta": [0.9, 0.95, 0.99],
+                "kappa": 8, "rhoStar": 3, "layerWeight": [0, 0.5, 0.5, 0.5, 0.5], "usableMin": 0.1}
+    assert summary["anbe_params"] == defaults
+    assert summary["ebox_growth"] > 1
+
+    params.write_text("kappa=0  # nothing moves\nlayerWeight=0,1,1,0,0\n")
+    summary = run_route(path, tmp_path / "none", ripup="edge", boundary="anbe",
+                        anbe_params=params)["summary"]
+    assert summary["anbe_params"] == {**defaults, "kappa": 0, "layerWeight": [0, 1, 1, 0, 0]}
+    assert summary["ebox_growth"] == 1
+    run_route(path, tmp_path / "pad", ripup="edge", boundary="pad=0")
+    none, pad = ((tmp_path / d / "solution.sol").read_bytes() for d in ("none", "pad"))
+    assert none == pad
+
+    for text, message in (("kapa=1", "kapa"), ("layerWeight=1,1", "layerWeight")):
+        params.write_text(text)
+        done = route("--snapshot", path, "--out", tmp_path / "bad", "--gpu", SGR_GPU,
+                     "--boundary", "anbe", "--anbe-params", params)
+        assert done.returncode == 2 and message in done.stderr
+        assert not (tmp_path / "bad" / "summary.json").exists()
 
 
 def ripup_check(snapshot, level):
@@ -93,8 +123,6 @@ def test_route_cli_usage_error(tmp_path):
 
 
 @pytest.mark.parametrize("option, value, message", [
-    ("--boundary", "anbe", "--boundary anbe is not available in this build yet"),
-    ("--anbe-params", "f", "--anbe-params is not available in this build yet"),
     ("--dump-batch", "1:0,1:3", "--dump-batch is not available in this build yet"),
     ("--dump-batch", "1", "--dump-batch must be"),
     ("--dump-batch", "1:0,", "--dump-batch must be"),

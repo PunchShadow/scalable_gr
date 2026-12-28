@@ -48,15 +48,18 @@ std::vector<NetRoute> readRoutes(const Grid& g, std::size_t nets,
 }
 
 void installRoutes(State& st, std::vector<NetRoute> routes) {
-    const std::size_t cells = st.snap.grid.cells();
-    st.demand = Demand{std::vector<int32_t>(cells), std::vector<int32_t>(cells)};
-    for (std::size_t n = 0; n < routes.size(); ++n) {
-        st.nets[n].route = std::move(routes[n]);
-        applyRoute(st.demand, st.nets[n].route, +1);
-    }
+    for (std::size_t n = 0; n < routes.size(); ++n) st.nets[n].route = std::move(routes[n]);
+    st.demand = demandOf(st.snap.grid, st.nets);
 }
 
 }  // namespace
+
+Demand demandOf(const Grid& g, const std::vector<Net>& nets) {
+    const std::size_t cells = g.cells();
+    Demand demand{std::vector<int32_t>(cells), std::vector<int32_t>(cells)};
+    for (const Net& net : nets) applyRoute(demand, net.route, +1);
+    return demand;
+}
 
 State makeState(Snapshot snapshot) {
     State st;

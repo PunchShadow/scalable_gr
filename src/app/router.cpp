@@ -12,9 +12,11 @@
 #include "core/route_graph.h"
 #include "gpu/engine.h"
 #include "ref/cpu_maze.h"
+#include "stages/anbe.h"
 #include "stages/batching.h"
 #include "stages/boundary.h"
 #include "stages/ripup.h"
+#include "stages/rudy.h"
 #include "stages/sr.h"
 
 namespace sgr {
@@ -63,6 +65,8 @@ auto engineCall(Call call) {
     }
 }
 
+int64_t area(const Box& b) { return int64_t(b.ux - b.lx + 1) * (b.uy - b.ly + 1); }
+
 int64_t overflowCount(const State& state) {
     const std::vector<char> overflow = overflowNets(state);
     return std::count(overflow.begin(), overflow.end(), 1);
@@ -77,6 +81,11 @@ public:
     void iterate(int iter) {
         const Grid& g = state_.snap.grid;
         const CostParams params = scheduleFor(state_.snap, iter, options_.rrrIters);
+        State before;  // of the rip-up; only for ANBE
+        if (sum_.anbe_params) {
+            const Timer timer(sum_.boundary_s);
+            before = demandAndRoutes(state_);
+        }
         RipupResult rip;
         {
             const Timer timer(sum_.ripup_s);
@@ -94,8 +103,16 @@ public:
         if (rip.tasks.empty()) return;
         {
             const Timer timer(sum_.boundary_s);
-            applyFixedPad(rip.tasks, g, paddingOf(options_.boundary));
+            if (sum_.anbe_params)
+                applyAnbe(rip.tasks, before, state_, *sum_.anbe_params);
+            else
+                applyFixedPad(rip.tasks, g, paddingOf(options_.boundary));
         }
+        for (const RerouteTask& task : rip.tasks) {
+            boxArea_ += area(task.box);
+            eboxArea_ += area(task.ebox);
+        }
+        sum_.ebox_growth = double(eboxArea_) / boxArea_;
 
         std::vector<RerouteTask> queue = std::move(rip.tasks);
         while (!queue.empty()) {
@@ -131,9 +148,7 @@ public:
         engine_.downloadDemand(other);
         require(other.wires == demand.wires && other.vias == demand.vias,
                 "the demand on the GPU is not that of the router's state");
-        other.wires.assign(other.wires.size(), 0);
-        other.vias.assign(other.vias.size(), 0);
-        for (const Net& net : state_.nets) applyRoute(other, net.route, +1);
+        other = demandOf(state_.snap.grid, state_.nets);
         require(other.wires == demand.wires && other.vias == demand.vias,
                 "the routes do not add up to the router's demand");
         std::vector<int> unconnected;
@@ -200,8 +215,30 @@ private:
     const RouterOptions& options_;
     Engine& engine_;
     RouterSummary& sum_;
+    int64_t boxArea_ = 0, eboxArea_ = 0;  // over all tasks so far
     std::vector<int> rerouted_, failed_;  // nets of the last iteration, the former ascending
 };
+
+// The shortest text that reads back as the same float.
+std::string shortest(float value) {
+    char text[32];
+    return {text, std::to_chars(text, text + sizeof text, value).ptr};
+}
+
+std::string toJson(const AnbeParams& p) {
+    const auto list = [](const float* begin, const float* end) {
+        std::string text;
+        for (const float* v = begin; v != end; ++v) text += (v == begin ? "" : ", ") + shortest(*v);
+        return "[" + text + "]";
+    };
+    return "{\"fTopo\": " + list(p.fTopo, p.fTopo + 3) + ", \"pctl\": " + shortest(p.pctl) +
+           ", \"sideStrip\": " + std::to_string(p.sideStrip) +
+           ", \"theta\": " + list(p.theta, p.theta + 3) +
+           ", \"kappa\": " + std::to_string(p.kappa) + ", \"rhoStar\": " + shortest(p.rhoStar) +
+           ", \"layerWeight\": " +
+           list(p.layerWeight.data(), p.layerWeight.data() + p.layerWeight.size()) +
+           ", \"usableMin\": " + shortest(p.usableMin) + "}";
+}
 
 std::string quoted(const std::string& text) {
     std::string out = "\"";
@@ -224,8 +261,7 @@ std::string quoted(const std::string& text) {
 void checkOptions(const RouterOptions& options) {
     if (options.ripup != "net" && options.ripup != "edge")
         throw std::invalid_argument("--ripup must be net or edge");
-    if (options.boundary == "anbe") notAvailable("--boundary anbe");
-    paddingOf(options.boundary);
+    if (options.boundary != "anbe") paddingOf(options.boundary);
     if (options.mode != "timed" && options.mode != "trace")
         throw std::invalid_argument("--mode must be timed or trace");
     if (options.rrrIters < 1) throw std::invalid_argument("--rrr-iters must be at least 1");
@@ -233,7 +269,6 @@ void checkOptions(const RouterOptions& options) {
     if (options.batchCap < 0) throw std::invalid_argument("--batch-cap must be at least 0");
     if (options.batchOrder != "reverse" && options.batchOrder != "forward")
         throw std::invalid_argument("--batch-order must be forward or reverse");
-    if (!options.anbeParams.empty()) notAvailable("--anbe-params");
     if (!options.dumpBatches.empty()) notAvailable("--dump-batch");
 }
 
@@ -253,6 +288,11 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
     sum.rounds = options.rounds;
     sum.batch_cap = options.batchCap;
     sum.batch_order = options.batchOrder;
+    if (options.boundary == "anbe") {
+        sum.anbe_params =
+            options.anbeParams.empty() ? AnbeParams{} : loadAnbeParams(options.anbeParams);
+        sum.anbe_params->layerWeight = layerWeights(snap.grid, *sum.anbe_params);
+    }
     sum.snapshot_hash = snap.stateHash();
     sum.ovfl_nets_before = overflowCount(state);
 
@@ -302,6 +342,7 @@ std::string toJson(const RouterSummary& s) {
     number("rounds", s.rounds);
     number("batch_cap", s.batch_cap);
     text("batch_order", s.batch_order);
+    add("anbe_params", s.anbe_params ? toJson(*s.anbe_params) : "null");
     number("nets_rerouted", s.nets_rerouted);
     number("wire_edges_ripped", s.wire_edges_ripped);
     number("vias_ripped", s.vias_ripped);
@@ -310,6 +351,7 @@ std::string toJson(const RouterSummary& s) {
     number("attachments", s.attachments);
     number("requeued", s.requeued);
     number("failed_nets", s.failed_nets);
+    number("ebox_growth", s.ebox_growth);
     number("ovfl_nets_before", s.ovfl_nets_before);
     number("ovfl_nets_after", s.ovfl_nets_after);
     number("ripup_s", s.ripup_s);
