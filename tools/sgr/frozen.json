@@ -3,5 +3,5 @@
   "rounds": 3,
   "anbe": {},
   "route_len_per_pin": 130,
-  "frozen_commit": null
+  "frozen_commit": "93c5eee4d2da3d730a2d48d5d7ce6c1b9ffa611d"
 }
