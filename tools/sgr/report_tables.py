@@ -541,8 +541,8 @@ def batching_table(comparison):
                             ["batches", "max_batch", "nets_rerouted"])
     if rows:
         rows.insert(0, ["論文 Fig. 9（12 個設計平均）", *(ratio(x, 2) for x in PAPER_FIG9), "1.00"])
-        notes.append("padding 的批次比值與論文不同時，可能的原因（沒有另外驗證）是 `weak` 初始解要重繞的 "
-                     "net 較多，見最後一欄。")
+        notes.append("最後一欄是 `ss` 重繞的 net 數對論文 Table I 的倍數；padding 的批次比值與論文的差異，"
+                     "見本章開頭的說明。")
     return table(["design", "batches(ss_anbe) / batches(ss)", "max_batch(ss_anbe) / max_batch(ss)",
                   "batches(ss_pad2) / batches(ss)", "重繞 net 數(ss) / 論文 Table I"], rows, notes)
 
