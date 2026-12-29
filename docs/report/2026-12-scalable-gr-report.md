@@ -6,23 +6,23 @@
 
 **指標的發現（三個開發集設計，第 4 章）**
 
-- **共享地圖的 sweep 有九成的格子是白掃的。** `full` 掃過的格子裡，屬於未完成 net 範圍的只有 8.7–10.1%（α = ΣA/ΣV）。GAMER 每條 net 掃整張粗網格，落在該 net bounding box 內的只有 0.23–1.4%。
+- **共享地圖的 sweep 有九成的格子是白掃的。** `full` 掃過的格子裡，屬於未完成 net 範圍的只有 8.6–10.1%（α = ΣA/ΣV）。GAMER 每條 net 掃整張粗網格，落在該 net bounding box 內的只有 0.23–1.4%。
 - **低 α 的時段很長。** `full` 有 57–65% 的 sweep 時間花在 α ≤ 10% 的步驟。換算到整個 R&R 是 31–41%（`ss` 是 44–54%），這是 active-region 做法可以著力的時間，不是保證省下的時間。
 - **一個重要原因是批次拖尾。** `full` 有 78–85% 的步驟時間，未完成的 net 已不到該批的一成；每步同時在繞的 net，中位數只有 3–6 條。
-- **sweep 在 R&R 的占比決定上限。** `full` 實測是 52–62%，所以就算 sweep 時間降到 0，R&R 最多快 2.1–2.7 倍。`ss` 是 75–86%。
+- **sweep 在 R&R 的占比決定上限。** `full` 實測是 52–63%，所以就算 sweep 時間降到 0，R&R 最多快 2.1–2.7 倍。`ss` 是 75–86%。
 - **用 64×64 的 tile 就能跳過大部分的格子。** `full` 可跳過 80–84% 的格子；但 98% 以上的工作量屬於跨 tile 的 net，tile 之間的交換省不掉。
 
 **和論文的比較（12 個設計，第 2 章）**
 
-- **速度：比 GAMER 快，但倍數比論文小。** 幾何平均 `ss` 2.33×、`full` 2.27×；論文的平均時間比是 0.21 與 0.18，約 4.8× 與 5.6×。原版 GAMER 在 RTX 4090 上，每條 net 的時間只有論文 GAMER* 的 1/2.3 到 1/4.2。
-- **資源：定性結論重現。** kernel launch 次數是 GAMER 的 3.6%（`ss`）與 2.5%（`full`），GPU 記憶體峰值是 4.8%。
-- **品質：好壞取決於怎麼算 GAMER 留在 pin 內的 via。** 計入時（`score`），`full` 是 GAMER 的 0.949 倍，12 個設計中 11 個較低（較好）。不計入時（`score_excl_pin`），`full` 是 0.984 倍但只有 5 個設計較低，`ss` 是 1.005 倍；三個開發集設計上，四個變體都比 GAMER 差。
+- **速度：比 GAMER 快，但倍數比論文小。** 幾何平均 `ss` 2.33×、`full` 2.27×；論文 Table II 的 12 個加速比用同樣的算法，是 5.05× 與 5.91×。原版 GAMER 在 RTX 4090 上，每條 net 的時間只有論文 GAMER* 的 1/2.3 到 1/4.2。
+- **資源：定性結論重現。** kernel launch 次數是 GAMER 的 3.6%（`ss`）與 2.5%（`full`），GPU 記憶體峰值是 4.8%。兩邊的範圍不同：GAMER 的 launch 次數包含 pattern routing，記憶體是整個 router；scalable-gr 的 launch 次數只有 R&R，記憶體是 R&R engine。
+- **品質：好壞取決於怎麼算 GAMER 留在 pin 內的 via。** 計入時（`score`），`full` 是 GAMER 的 0.949 倍，12 個設計中 11 個較低（較好）；`ss` 是 0.965 倍，10 個較低。不計入時（`score_excl_pin`），`full` 是 0.984 倍但只有 5 個設計較低，`ss` 是 1.005 倍，3 個較低；三個開發集設計上，四個變體都比 GAMER 差。
 - **完整方法不一定比 SS 快。** `full` 只在 3 個設計上比 `ss` 快，幾何平均慢 3%，和論文相反：在 `weak` 下 SR 只少繞 11% 的 net（論文 42%），省下的 GPU 時間多半抵不過單執行緒的 rip-up 與 ANBE。在 overflow 少的 `z` 初始解上則相反，`full` 的時間是 `ss` 的 0.32 倍。
 
 **不利於 scalable-gr 的結果**
 
-- 六個 `_metal5` 設計的 `overflow_sum` 都高於 GAMER，最多約 85 倍。在開發集的 `ispd19_test9_metal5` 上查到的原因是：搜尋限制在 net 的框內，遇到巨集阻擋時繞不出去。
-- `ispd18_test10_metal5` 是唯一連 `score` 都比 GAMER 差的設計，差 6–7%。
+- 六個 `_metal5` 設計的 `overflow_sum` 四個變體都高於 GAMER，最多約 85 倍。在開發集的 `ispd19_test9_metal5` 上查到的原因是：搜尋限制在 net 的框內，遇到巨集阻擋時繞不出去。
+- 連 `score` 都比 GAMER 差的設計有兩個：`ispd18_test10_metal5` 上四個變體都差，差 6–7%；`ispd19_test7` 上沒有 SR 的 `ss` 與 `ss_anbe` 差 0.1–0.2%。
 - ANBE 的批次數符合論文（×1.07），最大批次則縮到 0.81 倍，論文是 0.99 倍。
 - `z` 初始解下，不含 SR 的 `ss` 與 `ss_anbe` 比 GAMER 慢，只有 GAMER 速度的 0.17–0.71 倍。
 
@@ -48,11 +48,11 @@
 | `xplace_patch/0001-sgr-measurement.patch` | `ca7442e62ae9ec6ca8c2006d1d612ea9361295ebd5b5f34239560c056251c284` |
 | Xplace 量測版的 `gpugr` 函式庫 | `874c7cad42da545bc5472075109354e3876a0da6bfaa3e5c23c0788ba8f44949` |
 
-396 份 scalable-gr 的 `cmd.txt` 都有 `--rounds 3`，都沒有 `--anbe-params`。下面「產生本報告時的 commit」是產生報告當時的版本，不是量測的版本。
+396 份 scalable-gr 的 `cmd.txt` 都有 `--rounds 3`，都沒有 `--anbe-params`。下面「產生本報告時的 commit」包含產生這份報告所用的程式、文字與資料；報告檔本身在它的下一個 commit。它不是量測的版本。
 
 **為什麼用 `weak` 初始解。** 原生的 `z` 只留下 0.2–3.3% 的 overflow net，maze 階段幾乎沒有工作。`blind` 在三個開發集設計上是 98.0%、83.1%、82.6%，都超過 20% 的門檻。overflow net 數是論文 Table I（36,812、336,227、341,262）的 1.03、2.13、2.09 倍，所以兩個 `ispd19` 設計的工作量約是論文的兩倍。只限制轉折位置的做法（`nearl`）太溫和，只有 1.7%、0.4%、4.3%（設計 spec §12），沒有採用。
 
-**GAMER 的 route 緩衝區。** 凍結值 130 夠用，沒有設計需要調大；開發集上觀察到的最大值是 109。
+**GAMER 的 route 緩衝區。** 凍結值 130 夠用，沒有設計需要調大；每個 pin 的 route 長度，90 次 GAMER 執行的最大值是 114（`ispd19_test8`），開發集是 109；`route_buf_overflow` 全部是 0。
 
 ### 硬體
 
@@ -67,7 +67,7 @@
 
 ### 版本與參數
 
-產生本報告時的 commit：`681a67047499e88186cb529f5d2c9c6de8a7a496`
+產生本報告時的 commit：`473c915a46a995f7e3976c0be408b9052ba040f2`
 
 凍結的參數（`tools/sgr/frozen.json`；`anbe` 是 `{}` 時全部用 router 的預設值）：
 
@@ -127,7 +127,7 @@
 
 scalable-gr 在 12 個設計上大多比 GAMER 快，而且 launch 次數與記憶體少一個數量級以上。品質的結論則取決於 pin 內的 via 怎麼算，而且 `_metal5` 設計上留下的 overflow 較多。
 
-**速度。** 對 GAMER 的加速比，幾何平均是 `ss` 2.33×、`ss_sr` 2.53×、`ss_anbe` 2.08×、`full` 2.27×。最大的是 `ispd19_test9_metal5`（`ss` 5.03×）；最小的是 `ispd19_test7`，`ss` 只有 1.06×，`ss_anbe` 是 0.94×，比 GAMER 慢，而有 SR 的兩個變體是 1.97× 與 1.70×。倍數比論文小，主要是基準不同：論文 GAMER* 每條 net 的時間是本次 gamer 的 2.29–4.16 倍。
+**速度。** 對 GAMER 的加速比，幾何平均是 `ss` 2.33×、`ss_sr` 2.53×、`ss_anbe` 2.08×、`full` 2.27×。四個變體都在 `ispd19_test9_metal5` 上最大（`ss` 5.03×）。沒有 SR 的兩個變體在 `ispd19_test7` 上最小：`ss` 只有 1.06×，`ss_anbe` 是 0.94×，比 GAMER 慢，這也是 12 個設計、四個變體中唯一較慢的組合。有 SR 的兩個變體在 `ispd18_test8` 上最小，`ss_sr` 1.55×、`full` 1.41×。倍數比論文小，主要是基準不同：論文 GAMER* 每條 net 的時間是本次 gamer 的 2.29–4.16 倍。
 
 **`full` 與 `ss`。** `weak` 下 `full` 只在 `ispd18_test8`、`ispd19_test7`、`ispd19_test7_metal5` 較快，另外 9 個較慢，`full / ss` 的幾何平均是 1.03；論文的 Ours 在每個設計上都比 SS 快。開發集的階段時間說明了原因（5 次平均，秒）：
 
@@ -145,21 +145,21 @@ scalable-gr 在 12 個設計上大多比 GAMER 快，而且 launch 次數與記�
 
 **品質。**
 
-- 以 `score` 看，四個變體的幾何平均是 GAMER 的 0.949–0.965 倍。
-- 以 `score_excl_pin` 看，有 SR 的兩個變體是 0.985（`ss_sr`）與 0.984（`full`），沒有 SR 的兩個都是 1.005。只看開發集，四個變體在三個設計上都大於 1。因此「scalable-gr 的品質較好」只在計入 pin 內 via 時對大多數設計成立。
-- 開發集上，scalable-gr 的線長多 2–7%，via 少 53–62%。線長為什麼較長，本輪沒有查出原因。
+- 以 `score` 看，四個變體的幾何平均是 GAMER 的 0.949–0.965 倍。12 個設計中，`ss_sr` 與 `full` 有 11 個較好，`ss` 與 `ss_anbe` 有 10 個。四個變體都較差的只有 `ispd18_test10_metal5`；`ispd19_test7` 上 `ss` 與 `ss_anbe` 也差 0.1–0.2%。
+- 以 `score_excl_pin` 看，有 SR 的兩個變體是 0.985（`ss_sr`）與 0.984（`full`），沒有 SR 的兩個都是 1.005；較好的設計前者各 5 個，後者各 3 個。只看開發集，四個變體在三個設計上都大於 1。因此「scalable-gr 的品質較好」只在計入 pin 內 via 時對大多數設計成立。
+- 開發集上，scalable-gr 的線長多 2–7%，via 少 53–61%。線長為什麼較長，本輪沒有查出原因。
 
-**5 層金屬設計的 overflow。** 六個 `_metal5` 設計的 `overflow_sum` 都高於 GAMER，其餘六個都低於 GAMER。只在開發集的 `ispd19_test9_metal5` 上查過原因：
+**5 層金屬設計的 overflow。** 六個 `_metal5` 設計的 `overflow_sum` 都高於 GAMER，其餘六個都低於 GAMER，四個變體都是如此。只在開發集的 `ispd19_test9_metal5` 上查過原因（`docs/report/scripts/metal5_overflow_*.py`）：
 
 - 四個變體的 `overflow_sum` 是 287,350–292,744，GAMER 是 3,911；`est_shorts` 是 4,099–4,174 對 406。
 - `ss` 的解答中，94% 的 overflow 落在垂直方向、而且固定用量已經占滿的邊上。
 - 穿過這些邊的線段有 85% 屬於這樣的 net：它的框內，兩個垂直層在同一段列上都找不到任何一條空的行。搜尋限制在框內，所以只能穿過；GAMER 搜尋整張圖，可以繞開。
 
-其他 `_metal5` 是保留集，只報告表列數字，不推論原因相同。其中 `ispd18_test10_metal5` 是唯一 `score` 較差的設計（1.061–1.070 倍，`score_excl_pin` 是 1.100–1.111 倍）。從表列數字看，`est_shorts` 是 24,680–25,835 對 17,228，增加的扣分大於 via 減少省下的分數。
+其他 `_metal5` 是保留集，只報告表列數字，不推論原因相同。其中 `ispd18_test10_metal5` 的 `score` 在四個變體上都較差（1.061–1.070 倍，`score_excl_pin` 是 1.100–1.111 倍）。從表列數字看，`est_shorts` 是 24,680–25,835 對 17,228，增加的扣分大於 via 減少省下的分數。
 
 **批次。** ANBE 的批次數是 `ss` 的 1.07 倍，和論文相同；最大批次是 0.81 倍，論文是 0.99 倍。三個開發集設計是 0.887、0.771、0.723，都沒有達到調參目標 0.9。調參時試過七組參數，在 `ispd19` 設計上達到 0.9 的那幾組，overflow net 只比 `ss` 少 1–6%，預設值則少 18%，所以保留預設值（`docs/report/tuning-log.md`）。
 
-**固定 padding 2。** 批次數只增加到 1.18、1.08、1.12 倍，論文是 2.10 倍。差距不能用「`weak` 要重繞的 net 較多」解釋：`ispd18_test5` 的重繞 net 數和論文幾乎相同（1.03 倍），比值仍只有 1.18。量到的直接原因是，批次數幾乎等於「疊在同一格上的框最多有幾個」（批次數是它的 1.01–1.03 倍），而 padding 2 只讓這個數從 510、1,257、1,080 增加到 598、1,349、1,210。論文為什麼增加得多，從現有資料無法判斷。
+**固定 padding 2。** 批次數只增加到 1.18、1.08、1.12 倍，論文是 2.10 倍。差距不能用「`weak` 要重繞的 net 較多」解釋：`ispd18_test5` 的重繞 net 數和論文幾乎相同（1.03 倍），比值仍只有 1.18。量到的直接原因是，批次數幾乎等於「疊在同一格上的框最多有幾個」（批次數是它的 1.01–1.03 倍，`docs/report/scripts/depth.py`），而 padding 2 只讓這個數從 510、1,257、1,080 增加到 598、1,349、1,210。論文為什麼增加得多，從現有資料無法判斷。
 
 **順序與大小的敏感度。**
 
@@ -624,7 +624,7 @@ ANBE 參數的取捨見 `docs/report/tuning-log.md`。
 
 | 項 | 條件（設計 spec §9） | 判定 | 依據 |
 |---|---|---|---|
-| 1 | `ispd18_test1` 與 `ispd19_test3` 上所有變體跑完，spec §6.5 的檢查全過 | 通過 | `work/runs/smoke/`：2 個設計 × 7 個 router × 3 次執行，42 次都是 `ok`；本次重查 42 份解答的 `scalable-gr check` 都是 exit 0、沒有未連通的 net，14 份 trace 通過 `trace_check`，每個組合 3 份解答的 sha256 相同（`work/runs/final/logs/smoke_check.log`） |
+| 1 | `ispd18_test1` 與 `ispd19_test3` 上所有變體跑完，spec §6.5 的檢查全過 | 通過 | `work/runs/smoke/`：2 個設計 × 7 個 router × 3 次執行，42 次都是 `ok`；本次重查 42 份解答的 `scalable-gr check` 都是 exit 0、沒有未連通的 net，14 份 trace 通過 `trace_check`，每個組合 3 份解答的 sha256 相同（`work/runs/final/logs/smoke_check.log`）。owner 隔離：`ispd19_test3` 的最大批次用同一個執行檔存檔後重播，`--verify` 與 `--check-cpu` 都是 exit 0，14 條路徑、2 個 attachment step（`work/runs/final/logs/replay_ncu.log`） |
 | 2 | evaluator 對 GAMER 解答算出的 WL、via、overflow net 數與 Xplace 回報一致 | 通過 | 15 個 GAMER 組合全部一致（`comparison.csv` 的 `xplace_check` 都是 `ok`）；比較方式見下表 |
 | 3 | 開發集、`weak` 初始解下，論文的定性結論成立，或有具體解釋為何不成立 | 通過 | 下面「第 3 項的數字」與第 2 章；不成立或不明顯的子項見說明 |
 | 4 | trace 的每一列都滿足 `0 ≤ D ≤ A ≤ L ≤ V`，欄位符合指標文件 §6 | 通過 | `sgr.trace_check` 檢查 81 個 trace 目錄（含保留集），81 個 exit 0，沒有違規（`work/runs/final/logs/trace_check.log`） |
@@ -635,10 +635,10 @@ ANBE 參數的取捨見 `docs/report/tuning-log.md`。
 
 說明：
 
-- 第 1 項：這批執行用原生的 `z` 初始解與 `rounds = 5`，早於參數凍結，但用的是同一個執行檔。`ispd18_test1` 沒有 overflow net，不會進入 maze，實際驗證 maze 的是 `ispd19_test3`。owner 隔離的檢查見第 5 項。
+- 第 1 項：這批執行用原生的 `z` 初始解與 `rounds = 5`，早於參數凍結，但用的是同一個執行檔。`ispd18_test1` 沒有 overflow net，不會進入 maze，所以沒有批次可以重播；實際驗證 maze 的是 `ispd19_test3`。重播用的存檔沿用這批執行的選項（`z`、`--rounds 5`），解答和 `full` 的 `timed_1` 相同。這個批次很小，大批次的檢查見第 5 項。
 - 第 2 項：`gr_wl`、`vias` 相等，`est_shorts` 在容許誤差內。`ovfl_nets` 在 15 個組合中有 7 個不是直接相等：evaluator 把完全沒有 route 的 net 也算成 overflow，Xplace 不算，兩者的差正好是 `empty_route_nets`（最多 52 條）。依專案裁定，以「Xplace 的數加上 `empty_route_nets`」為一致的條件。
-- 第 3 項：launch 次數（GAMER 的 1.2–7.0%）與記憶體（4.3–5.2%）明顯較低，成立。`full` 重繞的 net 較少，成立，但只少 4–8%，論文平均少 42%。ANBE 的批次數接近 padding 0（1.05–1.07 倍），成立；「明顯少於 padding 2」只有方向成立：少 9.4%、2.6%、5.9%，在 `ispd19_test9` 上稱不上明顯。原因是 padding 2 本身只讓批次數增加 8–18%（論文 110%）：批次數幾乎等於同一格上重疊的框數，而 padding 2 只讓重疊數增加 7–17%；論文增加較多的原因沒有查出。`score` 沒有惡化（0.963–0.990 倍），但 `score_excl_pin` 差 0.7–3.8%：via 較少，但線長多 2–7%，線長較長的原因沒有查出。`ispd19_test9_metal5` 的 `overflow_sum` 是 GAMER 的 74–75 倍，原因是搜尋限制在框內、繞不過巨集阻擋；這是在 `ss` 的解答上查到的（第 2 章）。
-- 第 5 項：`--verify` 逐步比對重播的 `dist` 雜湊與路徑和存檔相同：433、4,637、7,257 條路徑，31、61、58 個 attachment step。`--check-cpu` 用 CPU 參考實作在每條 net 自己的視窗內重算，結果也相同，這同時驗證 owner 隔離。存檔來自另外跑的一次 route，它的解答和本 tag `full` 的 `timed_1` 每一段線與 via 都相同（`work/runs/final/analysis/replay_vs_matrix.txt`）。
+- 第 3 項：launch 次數（四個變體是 GAMER 的 0.9–7.3%）與記憶體（4.3–5.2%）明顯較低，成立。`full` 重繞的 net 較少，成立，但只少 4–8%，論文平均少 42%。ANBE 的批次數接近 padding 0（1.05–1.07 倍），成立；「明顯少於 padding 2」只有方向成立：少 9.4%、2.6%、5.9%，在 `ispd19_test9` 上稱不上明顯。原因是 padding 2 本身只讓批次數增加 8–18%（論文 110%）：批次數幾乎等於同一格上重疊的框數，而 padding 2 只讓重疊數增加 7–17%；論文增加較多的原因沒有查出。`score` 在三個開發集設計上沒有惡化（四個變體 0.963–0.993 倍），但 `score_excl_pin` 差 0.7–3.8%：via 較少，但線長多 2–7%，線長較長的原因沒有查出。`ispd19_test9_metal5` 的 `overflow_sum` 是 GAMER 的 73–75 倍，原因是搜尋限制在框內、繞不過巨集阻擋；這是在 `ss` 的解答上查到的（第 2 章）。
+- 第 5 項：`--verify` 逐步比對重播的 `dist` 雜湊與路徑和存檔相同：433、4,637、7,257 條路徑，31、61、58 個 attachment step。`--check-cpu` 用 CPU 參考實作在每條 net 自己的視窗內重算，結果也相同，這同時驗證 owner 隔離。存檔來自另外跑的一次 route，它的解答和本 tag `full` 的 `timed_1` 每一段線與 via 都相同（`docs/report/scripts/replay_vs_matrix.py`）。
 - 第 7 項：只涵蓋 H 與 V sweep；via 步驟沒有參考 kernel。
 - 第 8 項：保留集只用 `comparison.csv` 的表列數字；它們的 trace 只跑過格式檢查 `trace_check`，沒有分析。
 
@@ -695,13 +695,13 @@ ANBE 參數的取捨見 `docs/report/tuning-log.md`。
 
 **先看這幾個結論：**
 
-- **α 很低，而且各變體差不多。** scalable-gr 的 ΣA/ΣV 是 8.6–10.2%，SR 與 ANBE 幾乎不改變它。批次剛開始時中位數是 8.5–26.5%，到最後一步剩 0.14–0.81%。
+- **α 很低，而且各變體差不多。** scalable-gr 的 ΣA/ΣV 是 8.6–10.3%，SR 與 ANBE 幾乎不改變它。批次剛開始時中位數是 8.5–26.5%，到最後一步剩 0.14–0.81%。
 - **「沒有 owner 的格」低估了可以跳過的量。** `full` 有 90–91% 的格子在所有未完成 net 的框外，沒有 owner 的只有 62–73%。差距來自同一批裡已經繞完的 net：它們的框仍留在 owner 表裡。只在批次開始時建一次 `belong` map，拿不到這一段。
 - **低 α 時段占 R&R 的三到四成。** 把 M06 實測的 sweep 占比乘上 M04 的 F(10%)，`full` 是 33%、41%、31%，`ss` 是 44%、54%、44%（依 `ispd18_test5`、`ispd19_test9`、`ispd19_test9_metal5`）。兩個因子都來自 trace 執行，含量測負擔。
 - **GAMER 浪費的比例更高。** 落在 net bounding box 內的格子只有 0.23–1.4%；它更新的格子（D）有 99% 以上在框外。框內 δ 是 22–32%。
 - **sweep 占 R&R 的比例，Amdahl 估算用實測欄。** `full` 是 57.9%、62.5%、51.8%。乘積那一欄（67.6%、66.5%、57.6%）是上限：用 `nsys` 量到的 GPU 等待時間核對，它高估 10%、6%、15%。
 - **tile 越小跳過越多，但交換不會消失。** `full` 在 B = 64 時跳過 80–84%，B = 256 時跳過 44–66%。以工作量加權的跨 tile 比率 βw 在 B = 64 時是 98% 以上，B = 256 時仍有 81–86%。
-- **最大批次的 sweep kernel 主要在讀記憶體。** `ncu` 量到 L2 命中率約 90%，DRAM 讀取 362–485 GB/s。寫入在 `ispd18_test5` 只有 20.5 GB/s，兩個 `ispd19` 設計是 283 與 270 GB/s，遠高於 M07 讀寫量模型的寫讀比例；可能是陣列放不進 L2、髒資料被逐出，本輪沒有驗證。所以 M07 的寫入估計不能當成實際的 DRAM 流量。
+- **最大批次的 sweep kernel 在小設計上幾乎只讀 DRAM，在兩個大設計上也大量寫入。** `ncu` 量到 L2 命中率約 90%，DRAM 讀取 362–485 GB/s。寫入在 `ispd18_test5` 只有 20.5 GB/s，兩個 `ispd19` 設計是 283 與 270 GB/s，約是讀取的 58–59%，遠高於 M07 讀寫量模型的寫讀比例；可能是陣列放不進 L2、髒資料被逐出，本輪沒有驗證。所以 M07 的寫入估計不能當成實際的 DRAM 流量。
 
 **每批上限改成 100 會怎樣。** 兩個 `ispd19` 設計的 α 反而更低（`full` 從 9.51%、8.65% 降到 6.73%、5.45%），因為每批的 net 更少，框蓋住的面積更小。`ispd18_test5` 沒有變化。
 
