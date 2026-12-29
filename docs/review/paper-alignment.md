@@ -1,86 +1,222 @@
-# scalable-gr 與 sweep-sharing 論文的一致性審查
+# How closely does scalable-gr follow the sweep-sharing paper?
 
-審查版本 [4fd72e3](https://github.com/PunchShadow/scalable_gr/commit/4fd72e3909ebeeb8c5c7edf062313456d5d6f9a1) · 對照 Chiang 等人 [Scalable GPU-Friendly Parallelization for Sweep-Based Maze Routing](https://doi.org/10.1109/TCAD.2026.3737066) 的作者稿，§III–IV，頁 5–12。
+This review compares [scalable-gr at 4fd72e3](https://github.com/PunchShadow/scalable_gr/commit/4fd72e3909ebeeb8c5c7edf062313456d5d6f9a1)
+with Sections III and IV of the authors' manuscript of Chiang et al.,
+[Scalable GPU-Friendly Parallelization for Sweep-Based Maze Routing](https://doi.org/10.1109/TCAD.2026.3737066)
+(pp. 5–12).
 
-**結論**　共享成本圖、批次內的 owner 隔離和多端點回溯符合論文的核心設計。現有實作可用來研究全圖 sweep 的工作量。若要用它判斷論文中選擇性拆線（SR）或自適應邊界擴張（ANBE）的個別貢獻，應先修正 SS 基準與候選集合，再確認選邊順序和掃描輪數帶來的誤差。
+**The shared-map routing engine follows the paper's core design.** Nets share
+a cost map, owner labels isolate their search regions, and backtracing connects
+terminals through their access points. This makes the implementation useful for
+measuring the work performed by full-layout sweeps.
 
-下表依對實驗結論的影響排序。優先度針對論文重現。[專案設計文件](../superpowers/specs/2026-12-28-scalable-gr-design.md) 把量測與重播列為主要目標，部分差異是有意的取捨。
+**The current experiments cannot isolate the effect of selective rip-up (SR).**
+Enabling SR also changes which nets qualify and how much of each route the
+router removes. Those differences affect the baseline for evaluating adaptive
+net-boundary expansion (ANBE) as well.
 
-| 優先度 | 項目 | 判定與影響 |
+The priorities below reflect the impact on reproducing the paper. The
+[project design](../superpowers/specs/2026-12-28-scalable-gr-design.md)
+prioritizes measurement and replay, which explains some of the deliberate
+implementation choices.
+
+| Priority | Finding | Consequence |
 |---|---|---|
-| 高 | SS 基準 | 拆整條 net，影響 Fig. 9 對 SR 的歸因 |
-| 高 | SR 的候選集合 | 只發生 via overflow 的已連通 net 在評分前就被排除，佔三個開發案例重繞數差額的 73.8–85.8% |
-| 高 | SR 的選邊順序 | 佇列中未更新的分數可能低估目前的分數，改成全量重排後，實測拆線數量改變 |
-| 中 | 固定輪數的最短路徑 | 三個批次中有 7 次接線成本高於相同搜尋範圍內的最低值 |
-| 中 | ANBE、批次順序、評分方式 | 部分參數由專案補定，實驗與論文的比較需標明條件 |
+| High | The sweep-sharing (SS) baseline removes entire routes. | Comparing `ss` with `ss_sr` changes both rip-up scope and selection policy. |
+| High | SR excludes connected nets with via overflow alone before scoring. | Those nets account for 73.8–85.8% of the difference in rerouted net counts across the three development designs. |
+| High | A candidate's score can rise while it waits in the heap. | Selecting the current maximum at every step changed the number of wire edges and vias removed. |
+| Medium | Ordinary batches use a fixed number of sweep rounds. | Seven paths in three saved batches cost more than the minimum within the same search box. |
+| Medium | Some ANBE parameters, batch execution order, and evaluation choices are specific to this project. | Comparisons with the paper depend on the experimental setup. |
 
-## 1. SS 同時改變了拆線範圍與選擇策略
+[Reproduction instructions and diagnostic code](reproduce.md) cover the candidate
+counts, selection order, GPU replay, shortest-path checks, and aggregate ratios.
 
-§IV-A（頁 10）說 SS 和 GAMER* 都處理全部 overflow nets，也把 SS 的品質改善歸因於 edge-based rip-up 保留既有線段。**處理所有溢位 net** 與 **移除每條 net 的全部線段** 是兩個獨立決定。論文沒有列出關閉 SR 時的完整偽碼，但這段說明支持以非選擇性的局部拆線作為 SS 基準。
+## 1. The SS baseline changes two variables at once
 
-[實驗矩陣](../../tools/sgr/run_matrix.py#L72-L84) 把 `ss`、`ss_anbe`、`ss_pad1`、`ss_pad2` 全部設為 `--ripup net`。[路由器](../../src/app/router.cpp#L101-L107) 只提供兩種拆線模式。[net 模式](../../src/stages/ripup.cpp#L50-L81) 清空整條路線，[edge 模式](../../src/stages/sr.cpp#L244-L307) 則連同 SR 評分、排序和停止條件一起啟用。
+Section IV-A (p. 10) says that SS and GAMER\* process all overflow nets. It also
+attributes the quality improvement of SS to edge-based rip-up preserving existing
+route segments. Processing every affected net and removing every segment of that
+net are separate decisions. The paper gives no complete pseudocode for SS with
+SR disabled, but its explanation supports using nonselective edge-level rip-up
+as the baseline.
 
-用[四接腳 T 形案例](../../tests/cpp/test_sr.cpp#L154-L170) 把一條支線上的邊設為唯一溢位處。net 模式移除 12 條單位 wire edge、8 個 via，留下 4 個待連接端點。edge 模式只移除 4 條單位 wire edge、2 個 via，保留主幹，留下 2 個端點。即使兩邊都重繞一條 net，GPU 工作量也不同。
+The [experiment matrix](../../tools/sgr/run_matrix.py#L72-L84) sets
+`--ripup net` for `ss`, `ss_anbe`, `ss_pad1`, and `ss_pad2`.
+The [router](../../src/app/router.cpp#L101-L107) offers two modes.
+[Net-level rip-up](../../src/stages/ripup.cpp#L50-L81) clears the entire route.
+[Edge-level rip-up](../../src/stages/sr.cpp#L244-L307) enables scoring,
+prioritization, and the SR stopping rule together.
 
-**建議**　保留既有 net-level 基準，另加一個對所有初始溢位分支做相同遞迴拆線、關閉評分與提前停止的模式。在相同候選、成本和邊界設定下比較此模式與 SR，分開列出拆除邊數、端點數、接線次數與時間。
+In the [four-pin T-shaped example](../../tests/cpp/test_sr.cpp#L154-L170),
+only one edge on a side branch overflows. Running both modes on that input
+illustrates why counting rerouted nets alone can hide a change in GPU work.
 
-## 2. 多數重繞數差額發生在 SR 評分之前
+| Mode | Unit wire edges removed | Vias removed | Terminals to connect |
+|---|---:|---:|---:|
+| Net | 12 | 8 | 4 |
+| Edge | 4 | 2 | 2 |
 
-[overflowNets](../../src/core/state.cpp#L117-L132) 包含 wire overflow、via overflow 和斷線。[SR 的入口](../../src/stages/sr.cpp#L249-L255) 跳過已連通且沒有 wire overflow 的 net。via 仍會參與[遞迴停止判定](../../src/stages/sr.cpp#L201-L204)，只是無法單獨觸發選邊。§III-A 對 via 的獨立評分沒有明確規定，這裡能確認的問題是比較雙方使用不同的候選集合。
+Both modes reroute one net. The edge-level mode preserves the trunk.
 
-逐一讀取三份 `weak` 快照，排除 `noroute`，再按 wire、via 和連通性分類。A 為 net-level 候選數，B 為 edge-level 拆線後仍須重接的任務數，C 為只有 via overflow 的已連通 net 數。
+**Keep the current whole-net baseline and add a nonselective edge-level mode.**
+Have it recursively remove all initially overflowing branches without SR scoring
+or early stopping. Compare that mode with SR using the same eligible nets, costs,
+and boundaries. Report removed edges, terminals, attachment steps, and runtime
+separately.
 
-| 設計 | A | B | A − B | C | C / (A − B) |
+## 2. Most of the difference in rerouted net counts arises before scoring
+
+[The net-level eligibility check](../../src/core/state.cpp#L117-L132) includes
+wire overflow, via overflow, and disconnected nets. [The SR entry condition](../../src/stages/sr.cpp#L249-L255)
+skips connected nets without wire overflow. A via can influence
+[where recursive rip-up stops](../../src/stages/sr.cpp#L156-L204), but via
+overflow alone cannot initiate selection. Section III-A leaves independent via
+scoring unspecified. The measurable issue is the difference in eligibility
+between the two modes.
+
+The following counts come from the three `weak` snapshots after excluding
+`noroute` nets. Each row compares the net-level candidates with the tasks that
+still need a connection after edge-level rip-up.
+
+| Design | Net-level candidates | Edge-level tasks | Difference | Connected nets with via overflow alone | Share of difference |
 |---|---:|---:|---:|---:|---:|
 | ispd18_test5 | 37,826 | 36,464 | 1,362 | 1,169 | 85.8% |
 | ispd19_test9 | 716,872 | 658,338 | 58,534 | 43,318 | 74.0% |
 | ispd19_test9_metal5 | 712,669 | 655,892 | 56,777 | 41,894 | 73.8% |
 
-以第一列為例，扣掉 1,169 條後只剩 193 條差額。這仍包含拆過線但維持連通的 net，因為[任務建立條件](../../src/stages/sr.cpp#L290-L305) 要求至少兩個端點。[報表](../../tools/sgr/report_tables.py#L29-L38) 已提示候選差異，上表量化了影響。這些比例只描述 net 數，無法換算成執行時間節省。
+For `ispd18_test5`, excluding the 1,169 via-only cases leaves a difference of
+193 nets. Even that remainder can include nets that stayed connected after
+losing a branch, because [task creation](../../src/stages/sr.cpp#L290-L305)
+requires at least two terminals. The [report generator](../../tools/sgr/report_tables.py#L37-L39)
+already flags this eligibility difference. The percentages quantify its
+contribution to net counts and say nothing about time saved.
 
-**建議**　讓兩種模式採同一套 via 政策，分開統計初始候選、實際拆線和需要重接的 net，避免將三者都稱為 ripped-up nets。
+**Use the same policy for via overflow in both modes.** Count
+initial candidates, nets that lost any routing segment, and nets requiring
+reconnection separately.
 
-## 3. SR 的分數公式相符，排序只能近似目前的最高分
+## 3. SR implements the scoring formula but can miss the current maximum
 
-§III-A（頁 6–7）的 `S = R × F × P`、目標使用率 0.3、拓撲係數、權重 0.3/0.4/0.3、七條平行軌道及兩格繞路懲罰均可在[參數](../../src/stages/sr.h#L11-L16)和[評分程式](../../src/stages/sr.cpp#L35-L135)找到。論文要求高分優先，並說每次拆線都會更新殘餘需求。
+Section III-A (pp. 6–7) prioritizes high scores and updates residual demand
+after each removal. The [parameters](../../src/stages/sr.h#L11-L16) and
+[scoring code](../../src/stages/sr.cpp#L35-L135) implement the paper's
+`S = R × F × P` formula, target utilization of 0.3, topology coefficients,
+feasibility weights of 0.3/0.4/0.3, seven parallel tracks, and two-GCell
+detour estimate.
 
-[優先佇列](../../src/stages/sr.cpp#L256-L288) 只重算彈出的候選，分數下降才放回。移除鄰近線段可能提高其他候選的平行或垂直可用資源，舊分數便會低估它們。此時堆頂不能保證是現況最高分。[既有測試](../../tests/cpp/test_sr.cpp#L312-L327) 涵蓋分數下降的情境。
+The [priority queue](../../src/stages/sr.cpp#L256-L288) recomputes only the
+candidate it pops. It reinserts that candidate if its score has fallen.
+Removing a neighboring route can free parallel tracks or perpendicular layers,
+raising the score of a candidate still in the heap. Its stored score can then
+be too low for the heap to return the current maximum. An
+[existing test](../../tests/cpp/test_sr.cpp#L312-L327) covers a falling score.
 
-在 `ispd18_test5.z` 保持原有 P90 快取及平手規則，逐次以 `scoreOf` 掃描所有仍存活的初始候選。原版 493 次選邊有 **153 次**存在嚴格更高分者。例如第 41 次選到 net 16831 的 8.31113，當時 net 38846 有 8.34632。改成每步取當下最大值後，拆線結果如下。
+On `ispd18_test5.z`, a diagnostic evaluated every live candidate with
+`scoreOf` before each removal, retaining the original cached 90th percentile
+and tie-breaking rules. In **153 of 493 decisions**, another candidate had a
+strictly higher score. At decision 41, for example, the router selected net
+16831 at 8.31113 while net 38846 scored 8.34632.
 
-| 選擇方式 | 選邊次數 | 拆除 wire edge 數 | 拆除 via 數 | 重接任務數 |
+| Selection rule | Decisions | Unit wire edges removed | Vias removed | Reconnection tasks |
 |---|---:|---:|---:|---:|
-| 原版 | 493 | 72,831 | 11,239 | 389 |
-| 全候選重排 | 495 | 72,938 | 11,243 | 389 |
+| Original heap | 493 | 72,831 | 11,239 | 389 |
+| Recompute and select the maximum | 495 | 72,938 | 11,243 | 389 |
 
-**建議**　新增「鄰邊釋放使未彈出候選升分」的測試，並用小案例的全量重排做對照。若保留目前的效能取捨，明確註記為近似排序。論文沒有指定分數快取方式，此例只證明兩種策略會拆掉不同數量的邊。
+The paper leaves score caching unspecified. This example establishes that
+the ordering changes the amount of rip-up. It does not establish which
+ordering gives better final routes.
 
-## 4. 三輪 sweep 能穩定重播，少數路徑仍有較低成本的選擇
+**Add a test where a neighboring removal increases the score of a queued candidate.** Use exhaustive rescoring as a reference on small
+cases. If the current queue policy is retained for speed, document the
+approximation.
 
-§III-D（頁 9）描述多輪傳播與最低成本端點回溯，未指定輪數。[CLI 預設](../../src/app/router.h#L22-L29) 為 5 輪，[實驗設定](../../tools/sgr/frozen.json#L2-L4) 為 3 輪。[一般批次](../../src/gpu/engine.cu#L329-L335) 使用固定輪數。只有重試至獨佔全圖後才按變化量停止，且有 64 輪上限。可連通的高成本路徑不會觸發[重試](../../src/app/router.cpp#L347-L362)。
+## 4. Three rounds reproduce the saved paths, with seven above the minimum cost
 
-重播三個開發設計各自最大的 `full` 批次。`--verify` 和 `--check-cpu` 全部通過。再固定每一步原本的來源、搜尋框、wire 與 via 成本，用獨立多源 Dijkstra 比對回溯路徑的實際成本與所有未接端點的最低成本。
+Section III-D (p. 9) describes repeated propagation and backtracing from the
+lowest-cost target without prescribing a round count. The
+[CLI defaults to five rounds](../../src/app/router.h#L22-L29), and the
+[frozen experiment uses three](../../tools/sgr/frozen.json#L2-L4).
+[Ordinary batches](../../src/gpu/engine.cu#L329-L335) use that fixed count.
+Only an exclusive full-layout retry checks for convergence, subject to a
+[64-round cap](../../src/gpu/engine.h#L61-L63). A high-cost path that connects
+the net does not trigger a [retry](../../src/app/router.cpp#L347-L362).
 
-| 設計 | 批次 | 路徑數 | 高於最低成本 |
+The largest saved `full` batch from each development design passed both
+`--verify` and `--check-cpu`. Both checks use the recorded round count.
+An independent multi-source Dijkstra search then measured the minimum cost
+to any unconnected terminal using the same source cells, search box,
+wire costs, and via costs at each step.
+
+| Design | Batch ID | Recorded paths | Paths above minimum cost |
 |---|---:|---:|---:|
 | ispd18_test5 | 559 | 433 | 0 |
 | ispd19_test9 | 1290 | 4,637 | 3 |
 | ispd19_test9_metal5 | 1107 | 7,257 | 4 |
+| **Total** | | **12,327** | **7** |
 
-以最後一列的 net 689075 第一次接線為例，三輪路徑成本為 **235,058,158**。固定相同目標 access point，Dijkstra 可達 3,437,004。允許改選 access point 時最低為 **3,277,001**，CPU sweep 多做一輪也能達到。這是單次接線的內部成本，不能當作整體品質分數。三個最大批次是特定樣本，7/12,327 也不能推估所有批次的發生率。
+For the first attachment of net 689075 in batch 1107, the recorded path had a cost of
+**235,058,158**. Dijkstra found a path costing 3,437,004 to the same access
+point. Allowing any eligible target access point lowered the minimum to
+**3,277,001**. One additional CPU sweep round reached that minimum.
 
-**建議**　將上述案例作為輪數敏感度測試，記錄可達但成本仍偏高的路徑。比較 3、4、5 輪與收斂結果時，同時報告額外的執行時間。
+These are internal costs for a single attachment. They do not measure the
+quality of the complete routing solution. The three largest batches are a
+selected sample, so the observed frequency cannot be extrapolated to all batches.
 
-## 5. 其餘機制與實驗條件
+**Keep this case as a regression test for sensitivity to the round count.** Compare three, four, and five rounds with convergence, measuring
+both the cost of reachable paths and the additional runtime.
 
-| 論文章節 | 實作與判定 |
-|---|---|
-| §III-A 連通塊 | [遞迴拆線](../../src/stages/sr.cpp#L156-L180) 在 pin 或保留至少兩條非溢位邊的節點停止。[連通塊](../../src/core/route_graph.cpp#L94-L126) 用 union-find 取代 BFS，同一 pin 的 AP 視為相通。[每個保留元件的全部格子](../../src/stages/ripup.cpp#L84-L101) 都可接線。另會移除受影響 net 的 [pin 內 via](../../src/stages/sr.cpp#L183-L199)，這是專案額外規則。 |
-| §III-B(a) ANBE | [方向性 RUDY](../../src/stages/rudy.cpp#L24-L65)、[四邊評分與百分位擴張](../../src/stages/anbe.cpp#L258-L309)、P90、兩格側帶、ρ⋆ = 3、κ = 8 符合文中結構。門檻 P90/P95/P99、層權重及 escape 算法由專案補定。[ρ 的分母](../../src/stages/anbe.cpp#L238-L255) 模擬單獨移除整條原 net，即使 SR 保留了部分分支也如此。論文未給出 ρ 的完整定義。 |
-| §III-B(b–c) 批次 | [按擴張面積遞減、放進首個無交集批次](../../src/stages/batching.cpp#L87-L109) 符合貪婪規則。批內成本固定，[批次預設反向執行](../../src/app/router.cpp#L131-L154)。論文明定建批順序，未明定執行方向。[順序實驗](../report/tuning-log.md#L59-L81) 顯示五輪時結果對方向敏感。 |
-| §III-C–D 共享圖 | [每批共用 dist 與 prev](../../src/gpu/engine.cu#L46-L58)，[兩個方向的 owner 表](../../src/gpu/engine.cu#L142-L164) 表示各層共用的 XY 範圍。[分段 sweep](../../src/gpu/sweep_kernels.cu#L133-L197) 在 owner 變化處截斷。[選取最低成本 AP 及回溯](../../src/gpu/attach_kernels.cu#L34-L106) 會將新路徑與端點加入來源集合。 |
-| §IV 實驗 | 論文使用 CUGR 2.0 L-shape、GAMER*、官方 ISPD24 evaluator、RTX A6000 與 Nsight Systems。此專案採用 Xplace/GGR 的 `blind` 初始解、Xplace GAMER、RTX 4090 及[自訂評分](../../tools/sgr/evaluate.py#L157-L195)。[launch 和記憶體統計](../../tools/sgr/report_tables.py#L29-L38) 涵蓋的階段也不同。不能以這些比值驗證 Table II、IV、V 的數值。 |
+## 5. Other mechanisms and experimental conditions
 
-依既有 `final` 實驗的 `comparison.csv`，對 12 個 `weak` 設計逐案計算 `full / ss` 再取算術平均，重接 net 數為 **0.896**，R&R 時間為 **1.044**（各案取五次中位數）。論文 §IV-C 報告的對應值為 **0.58** 與 **0.86**。本次沿用既有全套實驗數據，另做上述拆線與路徑檢查，未重新執行 12 案矩陣。多項條件同時不同，無法把差距歸因於單一技巧。
+### Connectivity and search boundaries
 
-[複查步驟與診斷程式](reproduce.md)涵蓋候選分類、選邊順序、GPU 重播及 Dijkstra 比較。建議先統一 SS 與 SR 的候選定義，再用相同輸入逐項切換選擇策略、邊界和輪數。
+- **Connected components (Section III-A).** [Recursive removal](../../src/stages/sr.cpp#L156-L180)
+  stops at a pin or at a node with at least two remaining non-overflowing edges.
+  The paper uses breadth-first search for connectivity. The implementation uses
+  [union-find](../../src/core/route_graph.cpp#L94-L126). The code joins all
+  access points of a pin and exposes [every cell in each preserved component](../../src/stages/ripup.cpp#L84-L101)
+  as an access point. It also removes [vias within a pin](../../src/stages/sr.cpp#L183-L199)
+  on affected nets, an additional project rule.
+- **ANBE (Section III-B(a)).** [Directional RUDY](../../src/stages/rudy.cpp#L24-L65),
+  [per-side severity and percentile expansion](../../src/stages/anbe.cpp#L258-L309),
+  the 90th-percentile utilization, two-cell side strips, ρ⋆ = 3, and κ = 8
+  follow the paper's structure. The project chooses the [P90/P95/P99 thresholds](../../src/stages/anbe.h#L16-L25),
+  layer weights, and escape calculation. The [denominator of ρ](../../src/stages/anbe.cpp#L238-L255)
+  models removing the entire original net in isolation, even when SR preserves
+  some branches. The paper leaves the exact definition of ρ open.
+- **Batching (Section III-B(b–c)).** [Decreasing expanded area and first-fit packing](../../src/stages/batching.cpp#L87-L109)
+  implement the greedy disjointness rule. Costs stay fixed within each batch.
+  The router [executes batches in reverse order by default](../../src/app/router.cpp#L131-L154).
+  The paper specifies construction order and leaves execution direction open.
+  The [five-round experiments](../report/tuning-log.md#L59-L81) show that
+  execution direction affects the results.
+- **Map sharing (Sections III-C–D).** The engine shares [distance and predecessor arrays](../../src/gpu/engine.cu#L46-L58)
+  across a batch. [Two orientations of the owner map](../../src/gpu/engine.cu#L142-L164)
+  represent the same XY regions on every layer. [Segmented sweeps](../../src/gpu/sweep_kernels.cu#L133-L197)
+  stop propagation at owner changes. [Target selection and backtracing](../../src/gpu/attach_kernels.cu#L34-L106)
+  add each new path and its terminal to the source set.
+
+### Experimental comparability
+
+Section IV uses CUGR 2.0 L-shaped initial routes, GAMER\*, the official ISPD24
+evaluator, an RTX A6000, and Nsight Systems. The project uses Xplace/GGR's
+`blind` initial routes, Xplace GAMER, an RTX 4090, and a
+[custom score](../../tools/sgr/evaluate.py#L157-L195). The
+[launch and memory counters](../../tools/sgr/report_tables.py#L30-L36) also
+cover different stages across routers. These differences limit direct
+comparisons with Tables II, IV, and V.
+
+The existing `final` experiment's `comparison.csv` gives the following arithmetic
+means of per-design `full / ss` ratios across 12 `weak` designs. Each runtime
+uses the median of five timed runs. The paper reports the corresponding ratios
+in Section IV-C and Figure 9.
+
+| Metric | Project | Paper |
+|---|---:|---:|
+| Rerouted net count | 0.896 | 0.58 |
+| Rip-up and reroute time | 1.044 | 0.86 |
+
+This review reused the existing 12-design results and ran the focused checks
+above. It did not rerun the full experiment matrix. To isolate the cause of
+the differences, first align the SS baseline and net eligibility, then vary
+the selection policy, boundaries, and round count one at a time.

@@ -1,8 +1,23 @@
-# 複查拆線與路徑成本
+# Reproducing the rip-up and path cost checks
 
-這份附錄提供[論文一致性審查](paper-alignment.md)的複查步驟。從倉庫根目錄在同一個 Bash session 依序執行。對應版本為 [4fd72e3](https://github.com/PunchShadow/scalable_gr/commit/4fd72e3909ebeeb8c5c7edf062313456d5d6f9a1)。
+These checks accompany the [implementation review](paper-alignment.md) of
+[commit 4fd72e3](https://github.com/PunchShadow/scalable_gr/commit/4fd72e3909ebeeb8c5c7edf062313456d5d6f9a1).
+Run the blocks in order from the repository root in one Bash session.
 
-依 [README](../../README.md) 建置後，使用實驗矩陣產生的三份開發集 `weak` 快照、`ispd18_test5.z.snap`，以及第 3 步保存的三個最大批次。這些大型輸入不在版本庫內。以下診斷程式都在暫存目錄編譯，只有 GPU 重播需要 CUDA 裝置。
+## Prerequisites
+
+Follow the [build and experiment instructions](../../README.md). The checks use
+`build/scalable-gr`, `build/libsgr_core.a`, GCC 11, Python 3, and the following local
+experiment files, which the repository excludes from version control.
+
+- The `weak` snapshots of the three development designs under `work/snap/`.
+- The separate `work/snap/ispd18_test5.z.snap` snapshot for the ordering check.
+- The largest `full` batch from each development design, saved under
+  `work/runs/final/replay/<design>/` using the three-round setting in step 3 of the README.
+
+The commands compile the diagnostics in a temporary directory. Only the GPU replay
+command requires a CUDA device once the build and inputs are available. Change
+`--gpu 1` to the index of an available device if needed.
 
 ~~~bash
 set -eu
@@ -11,9 +26,11 @@ designs=(ispd18_test5 ispd19_test9 ispd19_test9_metal5)
 compile=(g++-11 -std=c++17 -O2 -Isrc)
 ~~~
 
-## 1. 哪些 net 在選邊前就被排除？
+## 1. Count nets excluded before scoring
 
-把已連通且只有 via overflow 的 net 分出來。`overflowNets` 也包含斷線，故須獨立判斷連通性。依序顯示設計、net-level 候選數、只有 via overflow 的數量。
+The net-level policy includes disconnected nets. To isolate nets that qualify
+solely because of via overflow, the diagnostic checks both wire overflow and
+connectivity after excluding `noroute` nets.
 
 ~~~bash
 cat > "$tmp/pool.cpp" <<'CPP'
@@ -47,11 +64,28 @@ for d in "${designs[@]}"; do
 done
 ~~~
 
-第二行 JSON 的 `tasks` 是拆線後還需要重接的 net 數。`net-level 候選數 − tasks` 同時包含從未參選的 net 和進入 SR 後無須重接的 net。
+For each design, the first line gives the design name, the net-level candidate
+count, and the number of connected nets with via overflow alone. The next line
+contains the JSON output of `ripup-check`. Its `tasks` field counts nets that
+still need a connection after edge-level rip-up.
 
-## 2. 堆頂是否仍然是最高分？
+Subtracting `tasks` from the net-level count includes both nets excluded before
+scoring and eligible nets that need no further connection. The review reports
+the fraction of this difference accounted for by via-only overflow.
 
-在暫存副本的實際拆線點做全候選掃描。第一趟照原順序走，只計算嚴格高於當前選擇的情況。第二趟在每次決策改取當下最高分，平手照原本的 `Later`，把未選的堆頂放回。兩趟都沿用原本的 P90 快取與遞迴規則。成本隨候選數乘以決策次數成長，只對小型 `z` 案例執行。
+## 2. Check whether the heap selects the highest current score
+
+This diagnostic instruments a temporary copy of `src/stages/sr.cpp`. It scans
+every remaining candidate immediately before each rip-up decision.
+
+- The first pass follows the original heap order. It counts a miss only when
+  another live candidate has a strictly higher score.
+- The second pass selects the current maximum, applies the original `Later`
+  tie-breaker, and returns the popped entry to the heap if it was not selected.
+
+Both passes retain the original cached 90th percentile and recursive removal rules.
+The scan visits the initial candidate list once per decision, so use the small
+`z` case for this check.
 
 ~~~bash
 python3 - "$tmp" <<'PY'
@@ -108,11 +142,27 @@ PY
 build/scalable-gr ripup-check --snapshot work/snap/ispd18_test5.z.snap --ripup edge
 ~~~
 
-原版應得到 `decisions=493 misses=153 tasks=389 wires=72831 vias=11239`。以未插入診斷碼的 `ripup-check` 交叉核對最後三項。全量重排得到 `decisions=495 tasks=389 wires=72938 vias=11243`。
+The expected output for the two passes is
 
-## 3. GPU 重播、CPU sweep 與獨立最短路比較
+~~~text
+original decisions=493 misses=153 tasks=389 wires=72831 vias=11239
+rescore decisions=495 tasks=389 wires=72938 vias=11243
+~~~
 
-`--verify` 比對每步距離雜湊與路徑，`--check-cpu` 以各 net 的私有搜尋框檢查距離及 owner。兩者都使用存檔的輪數。下方額外從每一步實際已接通的格子執行多源 Dijkstra，在同一搜尋框、同一份 wire 和 via 成本中尋找所有未連接端點的最小成本。下一步仍採用存檔路徑，避免改變後續輸入。
+Check the original task, wire, and via counts against the unmodified
+`ripup-check` output. Its corresponding fields are `tasks`, `wire_edges_ripped`,
+and `vias_ripped`.
+
+## 3. Compare GPU replay, CPU sweeps, and shortest paths
+
+`--verify` compares distance hashes and paths at each step with the recorded
+batch. `--check-cpu` checks distances and owner isolation using a separate
+search box for each net. Both use the recorded number of rounds.
+
+The additional CPU diagnostic runs multi-source Dijkstra from the cells already
+connected at the start of each attachment. It uses the same box and wire and via
+costs as the saved batch. After comparing the costs, it commits the recorded path
+and terminal so the next attachment starts from the original state.
 
 ~~~bash
 cat > "$tmp/paths.cpp" <<'CPP'
@@ -227,4 +277,48 @@ for d in "${designs[@]}"; do
 done
 ~~~
 
-`actual` 取回溯路徑的實際邊成本總和。`same_ap` 固定同一個目標 access point，`best` 允許選擇任一未接端點的 access point。`extra_round` 只在超出最低成本時試算多一輪。此檢查限定上述無重試、無停滯的普通批次，沿用引擎的 `INF_DIST`，不評估整棵樹的最優性。
+For each attachment above the minimum cost, the diagnostic prints four values.
+
+| Field | Meaning |
+|---|---|
+| `actual` | Sum of the edge costs along the recorded backtrace |
+| `same_ap` | Dijkstra cost to the recorded target access point |
+| `best` | Minimum Dijkstra cost over all access points of all unconnected terminals |
+| `extra_round` | Cost of the path selected by the CPU sweep with one additional round |
+
+The expected batch summaries are
+
+~~~text
+ispd18_test5 batch=559 rounds=3 paths=433 above_min=0
+ispd19_test9 batch=1290 rounds=3 paths=4637 above_min=3
+ispd19_test9_metal5 batch=1107 rounds=3 paths=7257 above_min=4
+~~~
+
+This diagnostic assumes ordinary batches without retries or stalled tasks, as
+in these three dumps. It uses the engine's `INF_DIST` limit and evaluates each
+attachment independently. It makes no claim about the optimality of the final tree.
+
+## 4. Recalculate the 12-design ratios
+
+Use the existing `comparison.csv` from the `final` experiment. Each design has
+equal weight. The runtime for each router is the median of five timed runs.
+
+~~~bash
+python3 - <<'PY'
+import csv
+from statistics import mean
+
+with open("work/runs/final/comparison.csv", newline="") as f:
+    rows = {(r["design"], r["router"]): r for r in csv.DictReader(f)
+            if r["init"] == "weak" and r["router"] in {"ss", "full"}}
+designs = sorted({d for d, router in rows})
+assert len(designs) == 12 and len(rows) == 24
+assert all(int(row["n_timed"]) == 5 for row in rows.values())
+for field in ("nets_rerouted", "rr_s_median"):
+    ratios = [float(rows[d, "full"][field]) / float(rows[d, "ss"][field])
+              for d in designs]
+    print(field, f"{mean(ratios):.3f}")
+PY
+~~~
+
+The expected means are `0.896` for rerouted nets and `1.044` for runtime.
