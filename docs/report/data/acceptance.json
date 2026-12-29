@@ -2,8 +2,8 @@
   {
     "item": 1,
     "status": "通過",
-    "evidence": "`work/runs/smoke/`：2 個設計 × 7 個 router × 3 次執行，42 次都是 `ok`；本次重查 42 份解答的 `scalable-gr check` 都是 exit 0、沒有未連通的 net，14 份 trace 通過 `trace_check`，每個組合 3 份解答的 sha256 相同（`work/runs/final/logs/smoke_check.log`）",
-    "explanation": "這批執行用原生的 `z` 初始解與 `rounds = 5`，早於參數凍結，但用的是同一個執行檔。`ispd18_test1` 沒有 overflow net，不會進入 maze，實際驗證 maze 的是 `ispd19_test3`。owner 隔離的檢查見第 5 項。"
+    "evidence": "`work/runs/smoke/`：2 個設計 × 7 個 router × 3 次執行，42 次都是 `ok`；本次重查 42 份解答的 `scalable-gr check` 都是 exit 0、沒有未連通的 net，14 份 trace 通過 `trace_check`，每個組合 3 份解答的 sha256 相同（`work/runs/final/logs/smoke_check.log`）。owner 隔離：`ispd19_test3` 的最大批次用同一個執行檔存檔後重播，`--verify` 與 `--check-cpu` 都是 exit 0，14 條路徑、2 個 attachment step（`work/runs/final/logs/replay_ncu.log`）",
+    "explanation": "這批執行用原生的 `z` 初始解與 `rounds = 5`，早於參數凍結，但用的是同一個執行檔。`ispd18_test1` 沒有 overflow net，不會進入 maze，所以沒有批次可以重播；實際驗證 maze 的是 `ispd19_test3`。重播用的存檔沿用這批執行的選項（`z`、`--rounds 5`），解答和 `full` 的 `timed_1` 相同。這個批次很小，大批次的檢查見第 5 項。"
   },
   {
     "item": 2,
@@ -15,7 +15,7 @@
     "item": 3,
     "status": "通過",
     "evidence": "下面「第 3 項的數字」與第 2 章；不成立或不明顯的子項見說明",
-    "explanation": "launch 次數（GAMER 的 1.2–7.0%）與記憶體（4.3–5.2%）明顯較低，成立。`full` 重繞的 net 較少，成立，但只少 4–8%，論文平均少 42%。ANBE 的批次數接近 padding 0（1.05–1.07 倍），成立；「明顯少於 padding 2」只有方向成立：少 9.4%、2.6%、5.9%，在 `ispd19_test9` 上稱不上明顯。原因是 padding 2 本身只讓批次數增加 8–18%（論文 110%）：批次數幾乎等於同一格上重疊的框數，而 padding 2 只讓重疊數增加 7–17%；論文增加較多的原因沒有查出。`score` 沒有惡化（0.963–0.990 倍），但 `score_excl_pin` 差 0.7–3.8%：via 較少，但線長多 2–7%，線長較長的原因沒有查出。`ispd19_test9_metal5` 的 `overflow_sum` 是 GAMER 的 74–75 倍，原因是搜尋限制在框內、繞不過巨集阻擋；這是在 `ss` 的解答上查到的（第 2 章）。"
+    "explanation": "launch 次數（四個變體是 GAMER 的 0.9–7.3%）與記憶體（4.3–5.2%）明顯較低，成立。`full` 重繞的 net 較少，成立，但只少 4–8%，論文平均少 42%。ANBE 的批次數接近 padding 0（1.05–1.07 倍），成立；「明顯少於 padding 2」只有方向成立：少 9.4%、2.6%、5.9%，在 `ispd19_test9` 上稱不上明顯。原因是 padding 2 本身只讓批次數增加 8–18%（論文 110%）：批次數幾乎等於同一格上重疊的框數，而 padding 2 只讓重疊數增加 7–17%；論文增加較多的原因沒有查出。`score` 在三個開發集設計上沒有惡化（四個變體 0.963–0.993 倍），但 `score_excl_pin` 差 0.7–3.8%：via 較少，但線長多 2–7%，線長較長的原因沒有查出。`ispd19_test9_metal5` 的 `overflow_sum` 是 GAMER 的 73–75 倍，原因是搜尋限制在框內、繞不過巨集阻擋；這是在 `ss` 的解答上查到的（第 2 章）。"
   },
   {
     "item": 4,
@@ -26,7 +26,7 @@
     "item": 5,
     "status": "通過",
     "evidence": "三個開發集設計 `full` 的最大批次（`route --rounds 3` 存檔），`replay` 的 `--verify` 與 `--check-cpu` 都是 exit 0（`work/runs/final/logs/replay_ncu.log`）",
-    "explanation": "`--verify` 逐步比對重播的 `dist` 雜湊與路徑和存檔相同：433、4,637、7,257 條路徑，31、61、58 個 attachment step。`--check-cpu` 用 CPU 參考實作在每條 net 自己的視窗內重算，結果也相同，這同時驗證 owner 隔離。存檔來自另外跑的一次 route，它的解答和本 tag `full` 的 `timed_1` 每一段線與 via 都相同（`work/runs/final/analysis/replay_vs_matrix.txt`）。"
+    "explanation": "`--verify` 逐步比對重播的 `dist` 雜湊與路徑和存檔相同：433、4,637、7,257 條路徑，31、61、58 個 attachment step。`--check-cpu` 用 CPU 參考實作在每條 net 自己的視窗內重算，結果也相同，這同時驗證 owner 隔離。存檔來自另外跑的一次 route，它的解答和本 tag `full` 的 `timed_1` 每一段線與 via 都相同（`docs/report/scripts/replay_vs_matrix.py`）。"
   },
   {
     "item": 6,

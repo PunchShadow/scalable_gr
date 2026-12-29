@@ -12,8 +12,8 @@
 | `xplace_patch/0001-sgr-measurement.patch` | `ca7442e62ae9ec6ca8c2006d1d612ea9361295ebd5b5f34239560c056251c284` |
 | Xplace 量測版的 `gpugr` 函式庫 | `874c7cad42da545bc5472075109354e3876a0da6bfaa3e5c23c0788ba8f44949` |
 
-396 份 scalable-gr 的 `cmd.txt` 都有 `--rounds 3`，都沒有 `--anbe-params`。下面「產生本報告時的 commit」是產生報告當時的版本，不是量測的版本。
+396 份 scalable-gr 的 `cmd.txt` 都有 `--rounds 3`，都沒有 `--anbe-params`。下面「產生本報告時的 commit」包含產生這份報告所用的程式、文字與資料；報告檔本身在它的下一個 commit。它不是量測的版本。
 
 **為什麼用 `weak` 初始解。** 原生的 `z` 只留下 0.2–3.3% 的 overflow net，maze 階段幾乎沒有工作。`blind` 在三個開發集設計上是 98.0%、83.1%、82.6%，都超過 20% 的門檻。overflow net 數是論文 Table I（36,812、336,227、341,262）的 1.03、2.13、2.09 倍，所以兩個 `ispd19` 設計的工作量約是論文的兩倍。只限制轉折位置的做法（`nearl`）太溫和，只有 1.7%、0.4%、4.3%（設計 spec §12），沒有採用。
 
-**GAMER 的 route 緩衝區。** 凍結值 130 夠用，沒有設計需要調大；開發集上觀察到的最大值是 109。
+**GAMER 的 route 緩衝區。** 凍結值 130 夠用，沒有設計需要調大；每個 pin 的 route 長度，90 次 GAMER 執行的最大值是 114（`ispd19_test8`），開發集是 109；`route_buf_overflow` 全部是 0。
