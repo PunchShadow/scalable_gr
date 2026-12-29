@@ -420,8 +420,9 @@ METRICS = [
      "所以只列占比，不列絕對時間；分母是同一次 trace 的 R&R 時間，含量測負擔，所以占比偏低。"),
     ("M16 SRAM 可容納程度、M17 NoC 成本", "無", None, None, "TT 專用；本輪都在 GPU 上執行。"),
     ("M18 有效吞吐量", "有", _m18,
-     "前兩欄用 `comparison.csv` 的總數除以 `rr_s` 中位數，兩個 router 可以直接比較；其餘來自 timed "
-     "執行的 `batches.csv`。",
+     "前兩欄用 `comparison.csv` 的總數除以 `rr_s` 中位數。兩個 router 可以直接比較的是 `nets / rr_s`；"
+     "`attachments / rr_s` 的 GAMER 值用的是名目的 attachment 數（見限制）。其餘來自 timed 執行的 "
+     "`batches.csv`。",
      "GAMER 的 timed 執行沒有 `batches.csv`，所以沒有批次時間的數字。trace 的時間含量測負擔，不引用。"
      f"後四欄（批次時間與延遲）{ONE_TIMED_RUN}{NOMINAL_ATTACHMENTS}"),
 ]

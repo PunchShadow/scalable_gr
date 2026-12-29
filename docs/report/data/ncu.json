@@ -1,0 +1,17 @@
+{
+  "ispd18_test5": {
+    "l2_hit_rate": 0.9072,
+    "dram_read_GBps": 362.3,
+    "dram_write_GBps": 20.5
+  },
+  "ispd19_test9": {
+    "l2_hit_rate": 0.9024,
+    "dram_read_GBps": 485.2,
+    "dram_write_GBps": 283.4
+  },
+  "ispd19_test9_metal5": {
+    "l2_hit_rate": 0.9026,
+    "dram_read_GBps": 459.0,
+    "dram_write_GBps": 269.9
+  }
+}

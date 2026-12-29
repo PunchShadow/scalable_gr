@@ -37,6 +37,16 @@
 that. The sweep kernel was not tuned, since the target was met from the start. No version changed
 a stored `dist` hash or path.
 
+The rows above use the largest batch of `--ripup net --boundary pad=0`. On the largest batch of the
+full method (`--ripup edge --boundary anbe`, `rounds` 5) the ratio is 2.59 for ispd18_test5 (batch
+559) and 2.07 for ispd19_test9 (batch 1290). Both are below the target. They were measured in the
+review of this benchmark with the committed `bench` command; only the ratios were recorded, so there
+are no kernel times to list. The dumps with these batch numbers are
+`work/runs/task16/ispd18_test5/batch_rr1_b559.dump` and
+`work/runs/task16/ispd19_test9/batch_rr1_b1290.dump`; `scalable-gr bench --dump F --repeat 50 --gpu 1
+--out J.json` repeats the measurement. The ratio depends on the batch as well as on the state it
+starts from.
+
 Memory: no array was added for speed. `peak_gpu_bytes` of a full run (`--ripup edge --boundary
 anbe`) is 205520896 on ispd18_test5 and 926941184 on ispd19_test9, both at 1737482 and at d62e483.
 `bench` itself holds one more copy of `dist` and `prev`.

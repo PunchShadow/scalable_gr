@@ -39,6 +39,7 @@ These are specific to the machine of the experiment; change them for another one
 
 - `env.sh` has the absolute path of the interpreter (`SGR_PY`) and of `nvcc` 11.8.
 - `xplace_patch/setup_xplace_meas.sh` has `/usr/local/cuda-11.8` and `make -j28`.
+- The profiling command in step 3 below calls `/usr/local/cuda/bin/ncu`.
 - The trace rows of both routers say `RTX4090` in the `device` column, whatever the GPU is
   (`src/app/router.cpp` and the Xplace patch).
 
