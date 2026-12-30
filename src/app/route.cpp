@@ -69,7 +69,14 @@ RouterOptions routerOptions(const Options& given) {
     text("--variant", o.variant);
     text("--anbe-params", o.anbeParams);
     o.rrrIters = intOption(given, "--rrr-iters", o.rrrIters, 1);
-    o.rounds = intOption(given, "--rounds", o.rounds, 1);
+    o.converge = given.count("--rounds") && given.at("--rounds") == "converge";
+    if (!o.converge) {
+        try {
+            o.rounds = intOption(given, "--rounds", o.rounds, 1);
+        } catch (const UsageError&) {
+            throw UsageError("--rounds must be an integer of at least 1, or converge");
+        }
+    }
     o.batchCap = intOption(given, "--batch-cap", o.batchCap, 0);
     o.gpu = intOption(given, "--gpu", o.gpu, 0);
     if (given.count("--dump-batch")) setDumpBatches(o, given.at("--dump-batch"));

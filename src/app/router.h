@@ -27,6 +27,7 @@ struct RouterOptions {
     std::string boundary = "pad=0";
     int rrrIters = 1;
     int rounds = 5;
+    bool converge = false;  // see EngineConfig; `rounds` is then not used
     int batchCap = 0;  // most tasks in a batch, 0 for no limit
     std::string batchOrder = "reverse";  // or "forward", as created
     std::string mode = "timed";
@@ -48,6 +49,7 @@ struct RouterSummary {
     std::string eligible;                 // as used: wire or any
     std::optional<std::string> sr_order;  // of the selective pass only
     int gpu = 0, rrr_iters = 0, rounds = 0, batch_cap = 0;
+    bool converge = false;  // then "rounds" is "converge" in the JSON
     std::string batch_order;
     std::optional<AnbeParams> anbe_params;  // as used, layerWeight filled in; for "anbe" only
     // Sums over the iterations. Of the candidates of the rip-up stage (nets_candidate), those

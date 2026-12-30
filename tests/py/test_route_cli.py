@@ -128,6 +128,18 @@ def test_net_level_ripup_by_wire_overflow_on_s1(tmp_path):
     assert solutions[0] == solutions[1]
 
 
+def test_rounds_until_nothing_changes_on_s1(tmp_path):
+    path = s1_snap(tmp_path)
+    out = run_route(path, tmp_path / "o", rounds="converge")
+    summary = out["summary"]
+    assert set(summary) == SUMMARY_KEYS and summary["rounds"] == "converge"
+    assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
+    assert summary["requeued"] == 0
+    assert summary["launches"]["converge"] > 0 and "sweep_hv" not in summary["launches"]
+    five = run_route(path, tmp_path / "five")["summary"]
+    assert five["rounds"] == 5 and "converge" not in five["launches"]
+
+
 def test_adaptive_boundary_on_s1(tmp_path):
     path, params = tmp_path / "s1.snap", tmp_path / "anbe.kv"
     snap = synth.make_s1()
@@ -251,6 +263,8 @@ def test_route_cli_usage_error(tmp_path):
     ("--boundary", "pad=x", "--boundary must be"),
     ("--mode", "fast", "--mode must be"),
     ("--rounds", "0", "--rounds must be"),
+    ("--rounds", "converged", "--rounds must be"),
+    ("--rounds", "", "--rounds must be"),
     ("--rrr-iters", "0", "--rrr-iters must be"),
     ("--batch-cap", "-1", "--batch-cap must be"),
     ("--batch-cap", "many", "--batch-cap must be"),

@@ -53,6 +53,8 @@ public:
         throw std::runtime_error(path_ + ": section '" + name + "' " + why);
     }
 
+    bool has(const std::string& key) const { return meta_.count(key) > 0; }
+
     const std::string& text(const std::string& key) const {
         const auto it = meta_.find(key);
         if (it == meta_.end()) fail("meta", "lacks key '" + key + "'");
@@ -167,6 +169,7 @@ void writeBatchDump(const std::string& path, const BatchDump& d) {
     number("rr", d.rr);
     number("batch", d.batch);
     number("rounds", d.rounds);
+    if (d.converge) number("converge", 1);  // only then, so that other dumps are as before
     number("L", d.grid.L);
     number("X", d.grid.X);
     number("Y", d.grid.Y);
@@ -215,6 +218,7 @@ BatchDump readBatchDump(const std::string& path) {
     d.rr = r.integer("rr", 0, MOST);
     d.batch = r.integer("batch", 0, MOST);
     d.rounds = r.integer("rounds", 0, MOST);
+    d.converge = r.has("converge") && r.integer("converge", 0, 1) == 1;
     Grid& g = d.grid;
     g.L = r.integer("L", 1, MOST);
     g.N = r.integer("N", 1, 1 << 15);  // so that N*N fits an int

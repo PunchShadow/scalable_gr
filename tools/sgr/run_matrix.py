@@ -25,7 +25,8 @@ to start: the directory stays as it is when the run ends gpu_busy or disk_low be
 and an ok one also when its snapshot fails. A snapshot that failed is not tried again for the
 other runs of the design.
 
-The sweep rounds, the ANBE parameters and GAMER's route length limit come from frozen.json.
+The sweep rounds, the ANBE parameters and GAMER's route length limit come from frozen.json;
+only the variants named for their rounds (_r4, _r5, _conv) have others.
 A route buffer overflow, in a snapshot run or a GAMER run, repeats the run with twice the
 limit, up to 1040. The limit is a capacity of GAMER, not a tuned setting, so this also holds
 after the freeze. The new value is written as soon as it is doubled: to frozen.json while
@@ -92,6 +93,13 @@ ROUTERS = {
     # the selection by the highest score of the moment instead of the queue
     "ss_sr_exact": _sgr("edge", "pad=0", "--sr-order", "exact"),
     "full_exact": _sgr("edge", "anbe", "--sr-order", "exact"),
+    # other numbers of sweep rounds than the frozen one, and as many as change something
+    "ss_r4": _sgr("net", "pad=0", "--rounds", "4"),
+    "ss_r5": _sgr("net", "pad=0", "--rounds", "5"),
+    "ss_conv": _sgr("net", "pad=0", "--rounds", "converge"),
+    "full_r4": _sgr("edge", "anbe", "--rounds", "4"),
+    "full_r5": _sgr("edge", "anbe", "--rounds", "5"),
+    "full_conv": _sgr("edge", "anbe", "--rounds", "converge"),
 }
 MODES = ("timed", "trace")
 MAX_ROUTE_LEN_PER_PIN = 1040
@@ -137,8 +145,10 @@ def router_command(combo, out, snapshot, gpu, frozen, run_id):
                        "--route-len-per-pin", frozen["route_len_per_pin"],
                        "--solution-out", out / "solution.sol", "--summary-out", out / "summary.json",
                        *(["--trace-dir", out, "--run-id", run_id] if trace else []))
+    options = ROUTERS[combo.router]
+    rounds = [] if "--rounds" in options else ["--rounds", str(frozen["rounds"])]
     command = [str(CHECK_BIN), "route", "--snapshot", str(snapshot), "--out", str(out),
-               *ROUTERS[combo.router], "--rounds", str(frozen["rounds"]), "--mode", combo.mode,
+               *options, *rounds, "--mode", combo.mode,
                "--gpu", str(gpu), "--variant", combo.router, "--run-id", run_id]
     if frozen["anbe"] and "anbe" in ROUTERS[combo.router]:
         path = out / "anbe.kv"

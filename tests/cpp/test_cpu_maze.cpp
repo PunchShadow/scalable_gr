@@ -262,6 +262,94 @@ TEST_CASE("L-shaped connection needs two rounds") {
     REQUIRE(m.costOf(path) == 2500);
 }
 
+// Two walls that a path from (0, 5) to (11, 5) can only pass for nothing at opposite ends:
+// the cheapest one has five straight pieces.
+Maze serpentine() {
+    Maze m(s1Grid());
+    for (int l : {2, 4}) {
+        for (int y = 0; y <= 7; ++y) m.cost[m.g.idx(l, 3, y)] = 5000;
+        for (int y = 2; y <= 9; ++y) m.cost[m.g.idx(l, 7, y)] = 5000;
+    }
+    m.build();
+    m.dist[m.g.idx(0, 0, 5)] = 0;
+    return m;
+}
+
+TEST_CASE("a path of five pieces needs five rounds") {
+    Maze m = serpentine();
+    const Grid& g = m.g;
+    const Box box{0, 0, g.X - 1, g.Y - 1};
+    const cell_t target = g.idx(0, 11, 5);
+    std::vector<int32_t> least(g.cells(), -1);
+    ref::leastCost(g, m.cost.data(), m.viaCost.data(), box, m.dist.data(), least.data());
+    // up 3, across the first wall, down 7, across the second, up 4, with a via at every turn
+    REQUIRE(least[target] == 6 * VIA + 25 * WIRE);
+
+    // three pieces: up 3, along y = 8 through the second wall, down 3
+    m.run(box, 3);
+    REQUIRE(m.dist[target] == 4 * VIA + 16 * WIRE + 5000);
+    REQUIRE(m.costOf(m.trace(target)) == m.dist[target]);
+    m.run(box, 4);
+    REQUIRE(m.dist[target] > least[target]);
+    m.run(box, 5);
+    REQUIRE(m.dist[target] == least[target]);
+    REQUIRE(m.costOf(m.trace(target)) == least[target]);
+
+    const int rounds = ref::runUntilConverged(g, m.prefix.data(), m.viaCost.data(), box, 64,
+                                              m.dist.data(), m.prev.data());
+    REQUIRE(rounds >= 5);
+    REQUIRE(rounds < 64);
+    REQUIRE(m.dist[target] == least[target]);
+    // the rounds that are given, and no more
+    REQUIRE(ref::runUntilConverged(g, m.prefix.data(), m.viaCost.data(), box, 3, m.dist.data(),
+                                   m.prev.data()) == 3);
+    REQUIRE(m.dist[target] == 4 * VIA + 16 * WIRE + 5000);
+}
+
+TEST_CASE("sweeps until nothing changes give the least cost of Dijkstra's algorithm") {
+    std::mt19937 rng(7);
+    int most = 0, unreachable = 0;
+    for (int trial = 0; trial < 200; ++trial) {
+        Maze m(trial % 2 ? fullRowGrid() : s1Grid());
+        const Grid& g = m.g;
+        for (cell_t c = 0; c < g.cells(); ++c) {
+            if (m.cost[c] == WIRE)
+                m.cost[c] = below(rng, 12) == 0 ? GGR_INF_COST : 1 + below(rng, trial % 3 ? 900 : 3);
+            m.viaCost[c] = 1 + below(rng, 700);
+        }
+        m.build();
+        const Box box = randomBox(g, rng);
+        // sources in and around the box, and other values that the reset has to clear
+        for (int k = 1 + below(rng, 3); k > 0; --k)
+            m.dist[g.idx(below(rng, g.L), below(rng, g.X), below(rng, g.Y))] = 0;
+        for (int k = 0; k < 20; ++k) {
+            int32_t& d = m.dist[g.idx(below(rng, g.L), below(rng, g.X), below(rng, g.Y))];
+            if (d != 0) d = 1 + below(rng, 50);
+        }
+        const std::vector<int32_t> before = m.dist;
+        std::vector<int32_t> least(g.cells(), -1);
+        ref::leastCost(g, m.cost.data(), m.viaCost.data(), box, m.dist.data(), least.data());
+        const int rounds = ref::runUntilConverged(g, m.prefix.data(), m.viaCost.data(), box, 64,
+                                                  m.dist.data(), m.prev.data());
+        REQUIRE(rounds < 64);
+        most = std::max(most, rounds);
+        INFO("trial " << trial);
+        for (cell_t c = 0; c < g.cells(); ++c) {
+            int l, x, y;
+            g.xyz(c, l, x, y);
+            if (x < box.lx || x > box.ux || y < box.ly || y > box.uy) {
+                REQUIRE(m.dist[c] == before[c]);
+                REQUIRE(least[c] == -1);
+            } else {
+                REQUIRE(m.dist[c] == least[c]);
+                unreachable += least[c] == INF_DIST;
+            }
+        }
+    }
+    REQUIRE(most > 5);
+    REQUIRE(unreachable > 100);
+}
+
 TEST_CASE("sweep never leaves the box and never crosses a blocked source") {
     Maze m(s1Grid());
     const Grid& g = m.g;

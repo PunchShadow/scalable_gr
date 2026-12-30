@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from helpers import CHECK_BIN, route_command, run_replay, run_route, s1_snap
+from helpers import CHECK_BIN, SGR, route_command, run_replay, run_route, s1_snap
 from sgr import snapio
 
 MAGIC = "SGRBAT01"
@@ -246,6 +246,103 @@ def test_replay_that_stalls_early_fails(tmp_path, dump, action):
     assert done.stdout == ""
 
 
+def path_check(dump, *args):
+    """The finished process of `scalable-gr path-check`, and its JSON lines."""
+    command = [str(CHECK_BIN), "path-check", "--dump", str(dump), *map(str, args)]
+    done = subprocess.run(command, capture_output=True, text=True)
+    return done, [json.loads(line) for line in done.stdout.splitlines()]
+
+
+@pytest.fixture
+def turning(tmp_path):
+    """The batch of S1 with the net whose path has to turn, routed with five rounds."""
+    run_route(s1_snap(tmp_path), tmp_path / "t", dump_batch="1:2", ripup="net", boundary="pad=0")
+    return tmp_path / "t" / "batch_rr1_b2.dump"
+
+
+def test_path_check_on_s1(tmp_path, turning):
+    done, lines = path_check(turning)
+    assert done.returncode == 0 and done.stderr == "" and len(lines) == 1
+    line = lines[0]
+    assert set(line) == {"design", "rr", "batch", "rounds", "attached", "stalled", "missed",
+                         "above_least", "cost", "least_cost", "worst_ratio", "most_rounds",
+                         "as_stored"}
+    _, sections = snapio.read_container(turning)
+    paths = len(ints(sections, "path_off")) - 1
+    assert paths == 2
+    assert (line["design"], line["rr"], line["batch"], line["rounds"]) == ("S1", 1, 2, 5)
+    assert (line["attached"], line["stalled"], line["missed"]) == (paths, 0, 0)
+    # the reference gives the paths of the GPU, and five rounds are enough for them
+    assert line["as_stored"] is True and line["most_rounds"] is None
+    assert line["above_least"] == 0 and line["cost"] == line["least_cost"] > 0
+    assert line["worst_ratio"] == 1
+
+    done, lines = path_check(turning, "--rounds", "1,5,converge")
+    assert done.returncode == 0 and [x["rounds"] for x in lines] == [1, 5, "converge"]
+    assert [x["as_stored"] for x in lines] == [None, True, None]
+    assert lines[1] == line
+    # one round cannot turn: a net stalls although it has a path
+    assert (lines[0]["attached"], lines[0]["stalled"], lines[0]["missed"]) == (1, 1, 1)
+    assert lines[2]["above_least"] == 0 and lines[2]["attached"] == paths
+    assert lines[2]["cost"] == line["cost"] and lines[2]["most_rounds"] == 2
+
+
+def test_path_check_finds_paths_that_are_not_the_stored_ones(tmp_path, turning):
+    _, sections = snapio.read_container(turning)
+    meta = sections["meta"].replace(b"rounds=5", b"rounds=1")
+    path = rewrite(turning, tmp_path / "one.dump", meta=meta)
+    done, lines = path_check(path)
+    assert done.returncode == 1 and str(path) in done.stderr and "stored paths" in done.stderr
+    assert [x["as_stored"] for x in lines] == [False]
+    done, lines = path_check(path, "--rounds", 5)  # not as the dump says it was routed
+    assert done.returncode == 0 and [x["as_stored"] for x in lines] == [None]
+
+
+def test_path_check_errors(tmp_path, dump):
+    for args in (["--rounds", "0"], ["--rounds", "3,"], ["--rounds", "all"], ["--rounds"],
+                 ["--gpu", 0]):
+        done, lines = path_check(dump, *args)
+        assert done.returncode == 2 and "usage:" in done.stderr and lines == []
+    done = subprocess.run([str(CHECK_BIN), "path-check"], capture_output=True, text=True)
+    assert done.returncode == 2 and "--dump" in done.stderr
+    _, sections = snapio.read_container(dump)
+    bad = rewrite(dump, tmp_path / "bad.dump",
+                  ebox=np.full_like(ints(sections, "ebox"), 99).tobytes())
+    done, lines = path_check(bad)
+    assert done.returncode == 2 and str(bad) in done.stderr and "outside the layout" in done.stderr
+
+
+def test_dump_and_replay_with_convergence(tmp_path):
+    """The dump says how it was routed, and the replay and the checks follow it."""
+    run_route(s1_snap(tmp_path), tmp_path / "o", dump_batch="1:2", rounds="converge",
+              ripup="net", boundary="pad=0")
+    dump = tmp_path / "o" / "batch_rr1_b2.dump"
+    _, sections = snapio.read_container(dump)
+    meta = dict(line.split("=", 1) for line in sections["meta"].decode().splitlines())
+    assert (meta["converge"], meta["rounds"], meta["version"]) == ("1", "5", "1")
+    for action in ("--verify", "--check-cpu"):
+        done = run_replay(dump, action)
+        assert done.returncode == 0, done.stderr
+    done, lines = path_check(dump)
+    assert done.returncode == 0 and [x["rounds"] for x in lines] == ["converge"]
+    assert lines[0]["as_stored"] is True and lines[0]["above_least"] == 0
+
+    # the number of rounds is not used
+    one = sections["meta"].replace(b"rounds=5", b"rounds=1")
+    path = rewrite(dump, tmp_path / "one.dump", meta=one)
+    for action in ("--verify", "--check-cpu"):
+        assert run_replay(path, action).returncode == 0
+    assert path_check(path)[0].returncode == 0
+    # without the mark it is: one round cannot turn
+    path = rewrite(dump, tmp_path / "fixed.dump", meta=one.replace(b"converge=1\n", b""))
+    assert b"converge" not in snapio.read_container(path)[1]["meta"]
+    assert run_replay(path, "--verify").returncode == 1
+    assert path_check(path)[0].returncode == 1
+    path = rewrite(dump, tmp_path / "bad.dump", meta=sections["meta"] + b"converge=2\n")
+    done = run_replay(path, "--verify")
+    assert done.returncode == 2 and "converge" in done.stderr
+
+
 def test_replay_usage_errors(tmp_path, dump):
     for args in ([], ["--repeat", 0], ["--repeat"], ["--verify", "--out", tmp_path / "x.json"],
                  ["--verify", "--verify"], ["--quick"]):
@@ -266,3 +363,24 @@ def test_isolation_on_real_batch(tmp_path, snap_ispd19_test3_z):
     for check in ("--verify", "--check-cpu"):
         done = run_replay(dump, check)
         assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.gpu
+def test_round_sensitivity_on_a_saved_batch():
+    """The largest batch of ispd19_test9_metal5 as the README's replay step saves it, routed
+    with three rounds: four of its paths cost more than the cheapest ones, that of net 689075
+    seventy times as much, and one round more finds them all."""
+    dump = SGR / "work/runs/final/replay/ispd19_test9_metal5/batch_rr1_b1107.dump"
+    if not dump.exists():
+        pytest.skip(f"no {dump}")
+    done, lines = path_check(dump, "--rounds", "3,4,converge")
+    assert done.returncode == 0, done.stderr
+    three, four, all_rounds = lines
+    assert (three["rounds"], three["as_stored"], three["attached"]) == (3, True, 7257)
+    assert (three["above_least"], three["stalled"]) == (4, 0)
+    assert three["worst_ratio"] == pytest.approx(235058158 / 3277001, rel=1e-6)
+    assert three["cost"] > three["least_cost"]
+    for more in (four, all_rounds):
+        assert (more["attached"], more["above_least"], more["stalled"]) == (7257, 0, 0)
+        assert more["cost"] == more["least_cost"]
+    assert 4 < all_rounds["most_rounds"] < 64

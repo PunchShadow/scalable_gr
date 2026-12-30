@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <limits>
+#include <queue>
+#include <utility>
 
 #include "core/error.h"
 
@@ -144,6 +147,62 @@ void runSchedule(const Grid& g, const int64_t* prefix, const int32_t* viaCost, c
         sweepAlong(g, prefix, box, false, dist, prev);
         sweepAlong(g, prefix, box, true, dist, prev);
         viaRelax(g, viaCost, box, dist, prev);
+    }
+}
+
+int runUntilConverged(const Grid& g, const int64_t* prefix, const int32_t* viaCost,
+                      const Box& box, int maxRounds, int32_t* dist, int32_t* prev) {
+    runSchedule(g, prefix, viaCost, box, 0, dist, prev);
+    const auto forCells = [&](const auto& f) {
+        for (int l = 0; l < g.L; ++l)
+            for (int x = box.lx; x <= box.ux; ++x)
+                for (int y = box.ly; y <= box.uy; ++y) f(dist[g.idx(l, x, y)]);
+    };
+    std::vector<int32_t> last;
+    for (int round = 0; round < maxRounds; ++round) {
+        last.clear();
+        forCells([&](int32_t d) { last.push_back(d); });
+        sweepAlong(g, prefix, box, false, dist, prev);
+        sweepAlong(g, prefix, box, true, dist, prev);
+        viaRelax(g, viaCost, box, dist, prev);
+        std::size_t i = 0;
+        bool changed = false;
+        forCells([&](int32_t d) { changed |= d != last[i++]; });
+        if (!changed) return round;
+    }
+    return maxRounds;
+}
+
+void leastCost(const Grid& g, const int32_t* cost, const int32_t* viaCost, const Box& box,
+               const int32_t* dist, int32_t* least) {
+    using Item = std::pair<int32_t, cell_t>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> queue;
+    for (int l = 0; l < g.L; ++l)
+        for (int x = box.lx; x <= box.ux; ++x)
+            for (int y = box.ly; y <= box.uy; ++y) {
+                const cell_t c = g.idx(l, x, y);
+                least[c] = dist[c] == 0 ? 0 : INF_DIST;
+                if (least[c] == 0) queue.emplace(0, c);
+            }
+    while (!queue.empty()) {
+        const auto [d, c] = queue.top();
+        queue.pop();
+        if (d != least[c]) continue;
+        int l, x, y;
+        g.xyz(c, l, x, y);
+        const auto relax = [&, d = d](cell_t to, int32_t hop) {
+            const int64_t through = static_cast<int64_t>(d) + hop;
+            if (through < least[to]) {  // so below INF_DIST
+                least[to] = static_cast<int32_t>(through);
+                queue.emplace(least[to], to);
+            }
+        };
+        if (l > 0) relax(g.down(c), viaCost[g.down(c)]);
+        if (l + 1 < g.L) relax(g.up(c), viaCost[c]);
+        if (l == 0) continue;  // no wires there
+        const bool vertical = g.vertical(l);
+        if (vertical ? y > box.ly : x > box.lx) relax(c - 1, cost[c - 1]);
+        if (vertical ? y < box.uy : x < box.ux) relax(c + 1, cost[c]);
     }
 }
 

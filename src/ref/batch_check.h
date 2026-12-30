@@ -15,9 +15,11 @@ namespace sgr::ref {
 class BatchCheck {
 public:
     // The eboxes must be disjoint and inside the layout. A batch of one exclusive task
-    // takes as many rounds as change something, at most `maxRounds`; others take `rounds`.
+    // takes as many rounds as change something, at most `maxRounds`; others take `rounds`,
+    // or with `converge` do as an exclusive one.
     BatchCheck(const Grid& g, const std::vector<int32_t>& cost, const std::vector<int32_t>& viaCost,
-               const std::vector<RerouteTask>& tasks, int rounds, int maxRounds);
+               const std::vector<RerouteTask>& tasks, int rounds, int maxRounds,
+               bool converge = false);
 
     // One attachment step. `before` is dist before its reset: the cells of an unfinished net
     // at 0 are its routed set. `dist` and `prev` are the result of the sweeps under test.
@@ -39,6 +41,7 @@ private:
     const std::vector<int32_t>& viaCost_;
     const std::vector<RerouteTask>& tasks_;
     int rounds_, maxRounds_;
+    bool converge_;
     std::vector<int64_t> prefix_;
     std::vector<int32_t> owner_;  // task by x*N + y, -1 for none
 };

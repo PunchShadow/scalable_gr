@@ -22,8 +22,9 @@ bool anyCell(const Grid& g, const Box& b, F f) {
 
 BatchCheck::BatchCheck(const Grid& g, const std::vector<int32_t>& cost,
                        const std::vector<int32_t>& viaCost, const std::vector<RerouteTask>& tasks,
-                       int rounds, int maxRounds)
+                       int rounds, int maxRounds, bool converge)
     : g_(g), viaCost_(viaCost), tasks_(tasks), rounds_(rounds), maxRounds_(maxRounds),
+      converge_(converge),
       prefix_(g.cells(), 0), owner_(static_cast<std::size_t>(g.N) * g.N, -1) {
     buildPrefix(g, cost.data(), prefix_.data());
     for (std::size_t i = 0; i < tasks.size(); ++i) {
@@ -34,17 +35,10 @@ BatchCheck::BatchCheck(const Grid& g, const std::vector<int32_t>& cost,
 }
 
 void BatchCheck::route(const RerouteTask& task, int32_t* dist, int32_t* prev) const {
-    if (!task.exclusive)
-        return runSchedule(g_, prefix_.data(), viaCost_.data(), task.ebox, rounds_, dist, prev);
-    runSchedule(g_, prefix_.data(), viaCost_.data(), task.ebox, 0, dist, prev);
-    std::vector<int32_t> last;
-    for (int round = 0; round < maxRounds_; ++round) {
-        last.assign(dist, dist + g_.cells());
-        sweepAlong(g_, prefix_.data(), task.ebox, false, dist, prev);
-        sweepAlong(g_, prefix_.data(), task.ebox, true, dist, prev);
-        viaRelax(g_, viaCost_.data(), task.ebox, dist, prev);
-        if (std::equal(last.begin(), last.end(), dist)) return;
-    }
+    if (task.exclusive || converge_)
+        runUntilConverged(g_, prefix_.data(), viaCost_.data(), task.ebox, maxRounds_, dist, prev);
+    else
+        runSchedule(g_, prefix_.data(), viaCost_.data(), task.ebox, rounds_, dist, prev);
 }
 
 std::string BatchCheck::at(int owner, cell_t c) const {

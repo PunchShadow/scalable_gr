@@ -329,7 +329,7 @@ void Engine::beginBatch(const std::vector<const RerouteTask*>& tasks) {
 std::vector<AttachOutcome> Engine::attachStep(std::vector<StepStat>* stats,
                                               const std::function<void()>& beforeCommit) {
     if (batchDone()) throw std::logic_error("the batch has no net left to attach");
-    if (batchExclusive_)
+    if (batchExclusive_ || config_.converge)
         runUntilConverged(stats);
     else
         runSchedule(stats);

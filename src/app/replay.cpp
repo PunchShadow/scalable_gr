@@ -87,7 +87,7 @@ void verify(Engine& engine, const BatchDump& dump) {
 void checkCpu(Engine& engine, const BatchDump& dump) {
     const Clock::time_point start = Clock::now();
     const ref::BatchCheck check(dump.grid, dump.cost, dump.viaCost, dump.tasks, dump.rounds,
-                                Engine::MAX_ROUNDS);
+                                Engine::MAX_ROUNDS, dump.converge);
     std::vector<char> finished;
     for (const RerouteTask& task : dump.tasks) finished.push_back(task.terms.size() == 1);
     std::size_t step = 0, netSteps = 0;
@@ -163,6 +163,7 @@ int runReplay(const Args& args) {
     config.device = intOption(given, "--gpu", 0, 0);
     const BatchDump dump = readBatchDump(path);
     config.rounds = dump.rounds;
+    config.converge = dump.converge;
     try {
         Engine engine(dump.grid, config);
         const std::vector<int32_t> none(dump.grid.cells(), 0);

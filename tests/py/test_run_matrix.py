@@ -141,6 +141,21 @@ def test_router_commands(router, expected, tmp_path):
     assert ("--sr-order" in pairs) == router.endswith("_exact")
 
 
+@pytest.mark.parametrize("router, rounds", [
+    ("ss_r4", "4"), ("ss_r5", "5"), ("ss_conv", "converge"),
+    ("full_r4", "4"), ("full_r5", "5"), ("full_conv", "converge"),
+])
+def test_variants_with_their_own_rounds(router, rounds, tmp_path):
+    frozen = {"rounds": 7, "anbe": {}, "route_len_per_pin": 130}
+    combo = run_matrix.Combo("ispd18_test1", "z", router, "timed", 1)
+    command = run_matrix.router_command(combo, tmp_path, tmp_path / "a.snap", 1, frozen, "id")
+    assert command.count("--rounds") == 1
+    pairs = dict(zip(command[2::2], command[3::2]))
+    assert (pairs["--rounds"], pairs["--variant"]) == (rounds, router)
+    base = run_matrix.ROUTERS["full" if router.startswith("full") else "ss"]
+    assert run_matrix.ROUTERS[router][:len(base)] == base
+
+
 def test_the_measured_variants_are_as_they_were():
     """What the frozen comparison ran: new variants come after them and leave them alone."""
     assert list(run_matrix.ROUTERS)[:11] == [

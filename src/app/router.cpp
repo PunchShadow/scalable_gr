@@ -230,6 +230,7 @@ private:
         dump.rr = id.rr;
         dump.batch = id.batch;
         dump.rounds = options_.rounds;
+        dump.converge = options_.converge;
         dump.design = state_.snap.design;
         dump.variant = options_.variant;
         engine_.downloadCosts(dump.cost, dump.viaCost);
@@ -449,6 +450,7 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
     sum.gpu = options.gpu;
     sum.rrr_iters = options.rrrIters;
     sum.rounds = options.rounds;
+    sum.converge = options.converge;
     sum.batch_cap = options.batchCap;
     sum.batch_order = options.batchOrder;
     if (options.boundary == "anbe") {
@@ -462,6 +464,7 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
     EngineConfig config;
     config.device = options.gpu;
     config.rounds = options.rounds;
+    config.converge = options.converge;
     config.trace = options.mode == "trace";
     Engine engine(snap.grid, config);
     engine.uploadStatic(snap);
@@ -516,7 +519,10 @@ std::string toJson(const RouterSummary& s) {
     text("mode", s.mode);
     number("gpu", s.gpu);
     number("rrr_iters", s.rrr_iters);
-    number("rounds", s.rounds);
+    if (s.converge)
+        text("rounds", "converge");
+    else
+        number("rounds", s.rounds);
     number("batch_cap", s.batch_cap);
     text("batch_order", s.batch_order);
     add("anbe_params", s.anbe_params ? toJson(*s.anbe_params) : "null");

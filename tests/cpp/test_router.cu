@@ -15,6 +15,7 @@
 #include "core/error.h"
 #include "gpu/engine.h"
 #include "ref/cpu_maze.h"
+#include "ref/path_check.h"
 #include "stages/batching.h"
 #include "stages/boundary.h"
 #include "state_helpers.h"
@@ -392,6 +393,88 @@ TEST_CASE("exclusive batches sweep until nothing changes") {
     }
 }
 
+TEST_CASE("with convergence every batch sweeps until nothing changes") {
+    std::mt19937 rng(22);
+    int64_t attached = 0, stalled = 0;
+    int mostRounds = 0;
+    for (int trial = 0; trial < 12; ++trial) {
+        const Grid g{trial % 2 ? 9 : 4, 10 + below(rng, 30), 10 + below(rng, 30),
+                     40 + below(rng, 3), trial / 2 % 2};
+        const Batch b = randomBatch(rng, g, trial % 3 ? 500 : 3, 1 + trial % 2);
+        const bool trace = trial % 4 == 3;
+        INFO("trial " << trial);
+        EngineConfig config = configOf(b, trace);
+        config.converge = true;
+        Engine e(g, config);
+        e.loadCosts(b.cost, b.viaCost);
+        e.beginBatch(pointers(b.tasks));
+        CpuBatch cpu(b);
+        std::vector<std::vector<std::vector<cell_t>>> paths(b.tasks.size());
+        std::vector<StepStat> stats;
+        while (!e.batchDone()) {
+            const auto outcomes = e.attachStep(trace ? &stats : nullptr);
+            // the rounds that change nothing leave what the reference has after all of them
+            requireSame(outcomes, cpu.step(Engine::MAX_ROUNDS));
+            for (const AttachOutcome& o : outcomes)
+                paths[o.task].push_back(o.stalled ? std::vector<cell_t>{} : o.path);
+            std::vector<int32_t> dist, prev;
+            e.downloadDist(dist, prev);
+            REQUIRE((dist == cpu.dist));
+            REQUIRE((prev == cpu.prev));
+            if (trace) {  // the last round is the one without a change
+                REQUIRE(stats.back().axis == 'C');
+                REQUIRE(stats.size() % 3 == 0);
+                const std::size_t n = stats.size();
+                REQUIRE(stats[n - 4].D + stats[n - 3].D + stats[n - 2].D == 0);
+            }
+        }
+        REQUIRE((trace || launches(e, "converge") > 0));
+        // and the paths are the cheapest ones
+        const ref::PathCheck check =
+            ref::checkPaths(g, b.cost, b.viaCost, b.tasks, std::nullopt, Engine::MAX_ROUNDS);
+        REQUIRE(check.mostRounds < Engine::MAX_ROUNDS);
+        REQUIRE(check.aboveLeast == 0);
+        REQUIRE(check.missed == 0);
+        REQUIRE((paths == check.paths));
+        attached += check.attached;
+        stalled += check.stalled;
+        mostRounds = std::max(mostRounds, check.mostRounds);
+    }
+    CAPTURE(attached, stalled, mostRounds);
+    REQUIRE(attached > 300);
+    REQUIRE(mostRounds > 5);
+}
+
+TEST_CASE("a fixed number of rounds can miss the cheapest path, convergence does not") {
+    // as in test_cpu_maze.cpp: two walls that leave a way of five straight pieces
+    Batch b = uniformBatch();
+    for (int l : {2, 4}) {
+        for (int y = 0; y <= 7; ++y) b.cost[b.g.idx(l, 3, y)] = 5000;
+        for (int y = 2; y <= 9; ++y) b.cost[b.g.idx(l, 7, y)] = 5000;
+    }
+    const Box all{0, 0, b.g.X - 1, b.g.Y - 1};
+    b.tasks = {taskWith(0, all, {{b.g.idx(0, 0, 5)}, {b.g.idx(0, 11, 5)}})};
+    b.rounds = 3;
+    std::vector<int64_t> prefix(b.g.cells(), 0);
+    ref::buildPrefix(b.g, b.cost.data(), prefix.data());
+    const auto costWith = [&](bool converge) {
+        EngineConfig config = configOf(b);
+        config.converge = converge;
+        Engine e(b.g, config);
+        e.loadCosts(b.cost, b.viaCost);
+        e.beginBatch(pointers(b.tasks));
+        const auto outcomes = e.attachStep();
+        REQUIRE(outcomes.size() == 1);
+        REQUIRE_FALSE(outcomes[0].stalled);
+        REQUIRE((launches(e, "converge") > 0) == converge);
+        return ref::pathCost(b.g, prefix.data(), b.viaCost.data(), outcomes[0].path);
+    };
+    const int64_t least = 6 * 400 + 25 * 100;
+    REQUIRE(ref::checkPaths(b.g, b.cost, b.viaCost, b.tasks, std::nullopt, 64).least == least);
+    REQUIRE(costWith(false) == 4 * 400 + 16 * 100 + 5000);
+    REQUIRE(costWith(true) == least);
+}
+
 TEST_CASE("beginBatch rejects tasks the kernels cannot handle") {
     const Batch b = uniformBatch();
     Engine e(b.g, {});
@@ -519,6 +602,26 @@ TEST_CASE("net-level rip-up of the nets with a wire in overflow routes S1") {
     REQUIRE(s.eligible == "wire");
     REQUIRE((s.nets_candidate == 4 && s.nets_rerouted == 4 && s.terminals == 9));  // as with any
     requireRouted(st);
+}
+
+TEST_CASE("the router sweeps until nothing changes when asked") {
+    State st = stateFromS1();
+    RouterOptions o = opts("net", "pad=0");
+    o.converge = true;
+    o.rounds = 1;  // not used
+    const RouterSummary s = runRouter(st, o);
+    REQUIRE(s.converge);
+    REQUIRE(toJson(s).find("\"rounds\": \"converge\"") != std::string::npos);
+    REQUIRE((s.failed_nets == 0 && s.requeued == 0));
+    // every step of every batch takes a round or more, of two launches
+    REQUIRE(s.launches.at("converge") >= 2 * static_cast<uint64_t>(s.batches));
+    requireRouted(st);
+
+    State fixed = stateFromS1();
+    const RouterSummary five = runRouter(fixed, opts("net", "pad=0"));
+    REQUIRE_FALSE(five.converge);
+    REQUIRE(toJson(five).find("\"rounds\": 5") != std::string::npos);
+    REQUIRE(five.launches.count("converge") == 0);
 }
 
 TEST_CASE("adaptive boundaries route S1 in batches of disjoint boxes") {

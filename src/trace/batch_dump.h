@@ -15,6 +15,7 @@ namespace sgr {
 struct BatchDump {
     Grid grid;
     int rr = 0, batch = 0, rounds = 0;
+    bool converge = false;  // as EngineConfig::converge; `rounds` is then not used
     std::string design, variant;
     std::vector<int32_t> cost, viaCost;  // L*N*N each, as the GPU computed them
     std::vector<RerouteTask> tasks;      // in batch order; ovflBefore and ovflAfter are not kept

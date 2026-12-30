@@ -17,6 +17,10 @@ namespace sgr {
 struct EngineConfig {
     int device = 0;
     int rounds = 5;
+    // Every attachment step takes as many rounds as change something, at most MAX_ROUNDS,
+    // instead of `rounds`: the paths are then the cheapest ones in their ebox, unless the
+    // rounds run out. A batch of one exclusive task does so in any case.
+    bool converge = false;
     bool trace = false;  // one launch per step, synchronised and counted
 };
 
@@ -110,7 +114,8 @@ public:
 
     // Starts a batch: task i owns its ebox, which holds all its terminals, and its routed
     // set is terms[0]. A batch of one exclusive task runs, in each step, as many rounds as
-    // change something, at most MAX_ROUNDS, instead of the configured number.
+    // change something, at most MAX_ROUNDS, instead of the configured number; with
+    // EngineConfig::converge every batch does.
     void beginBatch(const std::vector<const RerouteTask*>& tasks);
     // One schedule; then every unfinished net attaches the terminal of ref::selectTarget by
     // the path of ref::backtrace, and all cells of the terminal and along the path join its

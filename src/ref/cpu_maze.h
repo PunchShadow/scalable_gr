@@ -36,6 +36,20 @@ void viaRelax(const Grid& g, const int32_t* viaCost, const Box& box, int32_t* di
 void runSchedule(const Grid& g, const int64_t* prefix, const int32_t* viaCost, const Box& box,
                  int rounds, int32_t* dist, int32_t* prev);
 
+// reset; viaRelax; then rounds of (horizontal sweep, vertical sweep, viaRelax) for as long
+// as one lowers a dist, at most `maxRounds`. Returns the rounds that did. A round gives a
+// path one more straight piece, so a path of k pieces needs k rounds; when the rounds end
+// because nothing changes, dist is that of leastCost().
+int runUntilConverged(const Grid& g, const int64_t* prefix, const int32_t* viaCost,
+                      const Box& box, int maxRounds, int32_t* dist, int32_t* prev);
+
+// The least cost of a path inside the box from its cells with dist == 0 to each of its
+// cells, INF_DIST where there is none below that: Dijkstra's algorithm over single wire
+// edges and vias, which shares nothing with the sweeps but the costs. Writes `least` in the
+// box only.
+void leastCost(const Grid& g, const int32_t* cost, const int32_t* viaCost, const Box& box,
+               const int32_t* dist, int32_t* least);
+
 struct Pick {
     int term;  // -1: no unfinished terminal is reachable
     cell_t target;
