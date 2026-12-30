@@ -161,3 +161,53 @@ The hand-written parts come from `docs/report/text/`, the verdicts on the accept
 `docs/report/data/acceptance.json`. An input that does not exist is named in the report as
 「缺：<path>」. That includes the runs of earlier tags that the sensitivity tables use, such as
 `dev_order` (batch order, `rounds` = 5) and `tune_dev` (batch cap).
+
+### 5. The questions of the paper review
+
+The review of pull request 1 (`docs/review/paper-alignment.md`) compares the router with the
+paper and names what the experiment above cannot tell apart. The options below take those questions one at a time. They
+change nothing for the five routers of the experiment: without them the router gives the same
+solutions as before.
+
+| Option of `route` | Values | Meaning |
+|---|---|---|
+| `--ripup` | `net`, `edge`, `edge-all` | whole routes; the paper's selective rip-up; every branch that is in overflow at the start of the pass, without scores and without a target utilisation |
+| `--eligible` | `any`, `wire` | the overflow that makes a net a candidate of the pass: of a wire or a via (the default of `net`), or of a wire only (the default of `edge` and `edge-all`; `edge` takes no other, since it scores wire edges) |
+| `--sr-order` | `lazy`, `exact`, `rescan` | how `edge` finds the edge to remove next: a queue that looks again only at the score that comes up, the highest score of the moment, or the same by scoring every candidate before every removal (`src/stages/sr.h`) |
+| `--rounds` | a number, `converge` | the sweep rounds of an attachment step, or as many as change something, at most 64 |
+
+`summary.json` counts the rip-up stage in steps: the nets it looked at (`nets_candidate`), those
+that lost a wire or a via (`nets_changed`), those it left unconnected (`nets_rerouted`) and their
+`terminals`, next to `wire_edges_ripped`, `vias_ripped` and `attachments`. `collect` has them as
+the last columns of the table.
+
+The matrix has a variant for each step from `ss` to `ss_sr`, and for the rounds:
+
+| Variant | Options | Differs from |
+|---|---|---|
+| `ss_wire` | `--ripup net --eligible wire` | `ss` by the nets that have overflow in vias only |
+| `ss_edge` | `--ripup edge-all` | `ss_wire` by removing branches instead of routes; `ss_sr` differs from it by the selection alone |
+| `ss_edge_any` | `--ripup edge-all --eligible any` | `ss` by removing branches instead of routes. Of a net with overflow in vias only that is mostly a stack of vias inside a pin, which leaves the net connected and without a task: the nets rerouted are close to those of `ss_edge` |
+| `ss_edge_anbe` | `--ripup edge-all --boundary anbe` | `full` by the selection alone |
+| `ss_sr_exact`, `full_exact` | `--sr-order exact` | `ss_sr` and `full` by the order of the selection |
+| `ss_r4`, `ss_r5`, `ss_conv`, `full_r4`, `full_r5`, `full_conv` | `--rounds 4`, `5`, `converge` | `ss` and `full` by the sweep rounds |
+
+```bash
+$M --designs dev --init weak --modes timed --repeats 1 --gpu 1 --tag review1 \
+  --routers ss,ss_wire,ss_edge_any,ss_edge,ss_sr,ss_r4,ss_r5,ss_conv
+$M --designs dev --init weak --modes timed --repeats 1 --gpu 0 --tag review1 \
+  --routers ss_anbe,ss_edge_anbe,full,full_r4,full_r5,full_conv
+$SGR_PY -m sgr.collect --tag review1 --out work/runs/review1/comparison.csv
+```
+
+Two checks need no GPU. `ripup-check` runs one pass of the rip-up stage on a snapshot and
+prints its counts and time; it takes the three options of the stage. `path-check` routes the
+batch of a dump on the CPU reference and compares every attachment with the cheapest path in
+its box, which Dijkstra's algorithm finds; with `--rounds` it does so for each number of
+rounds, and routed as the dump was, the paths must be the stored ones:
+
+```bash
+build/scalable-gr ripup-check --snapshot work/snap/ispd18_test5.z.snap --sr-order exact
+build/scalable-gr path-check --rounds 3,4,5,converge \
+  --dump work/runs/final/replay/ispd19_test9_metal5/batch_rr1_b1107.dump
+```
