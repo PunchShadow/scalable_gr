@@ -17,7 +17,13 @@ SUMMARY_KEYS = {
     "boundary", "mode", "gpu", "run_id", "batch_cap", "batch_order",
     "anbe_params", "ebox_growth", "cost_us", "cost_changed_frac", "traffic_model",
     "dram_read_B", "dram_write_B", "dram_read_dense_B", "dram_write_dense_B", "dram_by_kind",
+    "eligible", "sr_order", "nets_candidate", "nets_changed", "terminals",
 }
+
+
+def sizes(summary):
+    return [summary[key] for key in ("nets_candidate", "nets_changed", "nets_rerouted",
+                                     "terminals", "wire_edges_ripped", "vias_ripped")]
 
 
 def route(*args):
@@ -37,6 +43,10 @@ def test_route_cli_on_s1(tmp_path):
     assert summary["failed_nets"] == 0 and summary["nets_rerouted"] == 4
     assert (summary["run_id"], summary["variant"], summary["init"]) == ('a "b"', "ss", "synth")
     assert (summary["ripup"], summary["boundary"], summary["mode"]) == ("net", "pad=0", "timed")
+    assert (summary["eligible"], summary["sr_order"]) == ("any", None)
+    # one of the four candidates has no route to lose; three nets of two pins and one of three
+    assert sizes(summary) == [4, 3, 4, 9, 26, 14]
+    assert summary["attachments"] == summary["terminals"] - summary["nets_rerouted"]
     assert (summary["rrr_iters"], summary["rounds"], summary["gpu"]) == (1, 5, SGR_GPU)
     assert (summary["batch_cap"], summary["batch_order"]) == (0, "reverse")
     assert summary["anbe_params"] is None and summary["ebox_growth"] == 1
@@ -72,8 +82,50 @@ def test_edge_level_ripup_on_s1(tmp_path):
     summary = out["summary"]
     assert set(summary) == SUMMARY_KEYS
     assert (summary["ripup"], summary["variant"]) == ("edge", "ss_sr")
+    assert (summary["eligible"], summary["sr_order"]) == ("wire", "lazy")
     assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
     assert summary["nets_rerouted"] == 3 and 0 < summary["wire_edges_ripped"] < 26
+    assert sizes(summary)[:4] == [4, 2, 3, 7]  # one net is spared, one has no route
+
+
+@pytest.mark.parametrize("order", ["exact", "rescan"])
+def test_other_orders_of_the_selection_on_s1(tmp_path, order):
+    """S1 has no score that rises: every order removes the same."""
+    path = s1_snap(tmp_path)
+    lazy = run_route(path, tmp_path / "lazy", ripup="edge")["summary"]
+    out = run_route(path, tmp_path / "o", ripup="edge", sr_order=order)
+    summary = out["summary"]
+    assert set(summary) == SUMMARY_KEYS and summary["sr_order"] == order
+    assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
+    assert sizes(summary) == sizes(lazy)
+    solutions = [(tmp_path / d / "solution.sol").read_bytes() for d in ("lazy", "o")]
+    assert solutions[0] == solutions[1]
+
+
+@pytest.mark.parametrize("eligible", [None, "wire", "any"])
+def test_edge_level_ripup_without_selection_on_s1(tmp_path, eligible):
+    path = s1_snap(tmp_path)
+    options = {} if eligible is None else {"eligible": eligible}
+    out = run_route(path, tmp_path / "o", ripup="edge-all", variant="ss_edge", **options)
+    summary = out["summary"]
+    assert set(summary) == SUMMARY_KEYS
+    assert (summary["ripup"], summary["eligible"], summary["sr_order"]) == (
+        "edge-all", eligible or "wire", None)
+    assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
+    # no net is spared, and S1's routes are single wires, which have no part to keep
+    assert sizes(summary) == [4, 3, 4, 9, 26, 14]
+
+
+def test_net_level_ripup_by_wire_overflow_on_s1(tmp_path):
+    path = s1_snap(tmp_path)
+    out = run_route(path, tmp_path / "o", ripup="net", eligible="wire")
+    summary = out["summary"]
+    assert (summary["ripup"], summary["eligible"], summary["sr_order"]) == ("net", "wire", None)
+    assert out["check"]["disconnected"] == [] and summary["failed_nets"] == 0
+    # S1 has no net with overflow in vias only
+    run_route(path, tmp_path / "any", ripup="net")
+    solutions = [(tmp_path / d / "solution.sol").read_bytes() for d in ("o", "any")]
+    assert solutions[0] == solutions[1]
 
 
 def test_adaptive_boundary_on_s1(tmp_path):
@@ -108,8 +160,10 @@ def test_adaptive_boundary_on_s1(tmp_path):
         assert not (tmp_path / "bad" / "summary.json").exists()
 
 
-def ripup_check(snapshot, level):
+def ripup_check(snapshot, level, **opts):
     command = [str(CHECK_BIN), "ripup-check", "--snapshot", str(snapshot), "--ripup", level]
+    for key, value in opts.items():
+        command += ["--" + key.replace("_", "-"), value]
     return json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
 
 
@@ -120,6 +174,51 @@ def test_ripup_check_on_s1(tmp_path):
     assert (net["tasks"], net["terminals"]) == (4, 9)
     assert (net["wire_edges_ripped"], net["vias_ripped"]) == (26, 14)
     assert (edge["tasks"], edge["terminals"]) == (3, 7)
+    assert (net["eligible"], net["sr_order"]) == ("any", None)
+    assert (edge["eligible"], edge["sr_order"]) == ("wire", "lazy")
+    assert (net["candidates"], net["changed"]) == (4, 3)
+    assert (edge["candidates"], edge["changed"]) == (4, 2)
+    # without --ripup the pass is the selective one
+    command = [str(CHECK_BIN), "ripup-check", "--snapshot", str(path)]
+    assert json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)[
+        "ripup"] == "edge"
+
+
+def test_ripup_check_modes_on_s1(tmp_path):
+    path = s1_snap(tmp_path)
+    same = ("candidates", "changed", "tasks", "terminals", "wire_edges_ripped", "vias_ripped")
+    lazy = ripup_check(path, "edge")
+    for order in ("exact", "rescan"):
+        other = ripup_check(path, "edge", sr_order=order)
+        assert other["sr_order"] == order and other["demand_matches_routes"]
+        assert [other[k] for k in same] == [lazy[k] for k in same]
+    net = ripup_check(path, "net")
+    for eligible in ("wire", "any"):
+        whole = ripup_check(path, "net", eligible=eligible)
+        every = ripup_check(path, "edge-all", eligible=eligible)
+        assert (whole["eligible"], every["eligible"]) == (eligible, eligible)
+        assert every["ripup"] == "edge-all" and every["sr_order"] is None
+        assert every["demand_matches_routes"]
+        assert [whole[k] for k in same] == [every[k] for k in same] == [net[k] for k in same]
+    assert ripup_check(path, "edge-all")["eligible"] == "wire"
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--ripup", "all"], "--ripup must be"),
+    (["--eligible", "via"], "--eligible must be"),
+    (["--eligible", ""], "--eligible must be"),
+    (["--ripup", ""], "--ripup must be"),
+    (["--sr-order", ""], "--sr-order must be"),
+    (["--eligible", "any"], "--eligible any needs"),  # the pass is edge
+    (["--sr-order", "eager"], "--sr-order must be"),
+    (["--ripup", "net", "--sr-order", "exact"], "--sr-order needs --ripup edge"),
+    (["--ripup", "edge-all", "--sr-order", "rescan"], "--sr-order needs --ripup edge"),
+])
+def test_ripup_check_bad_values(tmp_path, args, message):
+    command = [str(CHECK_BIN), "ripup-check", "--snapshot", str(s1_snap(tmp_path)), *args]
+    done = subprocess.run(command, capture_output=True, text=True)
+    assert done.returncode == 2 and message in done.stderr.splitlines()[0]
+    assert done.stdout == ""
 
 
 def test_trace_mode_gives_the_same_solution(tmp_path):
@@ -145,6 +244,10 @@ def test_route_cli_usage_error(tmp_path):
     ("--dump-batch", "1:0x", "--dump-batch must be"),
     ("--dump-batch", "1:0;", "--dump-batch must be"),
     ("--ripup", "all", "--ripup must be"),
+    ("--eligible", "via", "--eligible must be"),
+    ("--eligible", "", "--eligible must be"),
+    ("--sr-order", "eager", "--sr-order must be"),
+    ("--sr-order", "exact", "--sr-order needs --ripup edge"),  # the pass is net
     ("--boundary", "pad=x", "--boundary must be"),
     ("--mode", "fast", "--mode must be"),
     ("--rounds", "0", "--rounds must be"),
@@ -157,6 +260,13 @@ def test_route_cli_usage_error(tmp_path):
 def test_route_cli_bad_values(option, value, message, tmp_path):
     done = route("--snapshot", s1_snap(tmp_path), "--out", tmp_path / "o", option, value)
     assert done.returncode == 2 and message in done.stderr.splitlines()[0]
+    assert not (tmp_path / "o").exists()
+
+
+def test_route_cli_options_that_do_not_go_together(tmp_path):
+    done = route("--snapshot", s1_snap(tmp_path), "--out", tmp_path / "o", "--ripup", "edge",
+                 "--eligible", "any")
+    assert done.returncode == 2 and "--eligible any needs" in done.stderr.splitlines()[0]
     assert not (tmp_path / "o").exists()
 
 
@@ -202,6 +312,33 @@ def test_edge_level_ripup_on_real_design(snap_ispd18_test5_weak):
     assert net["demand_matches_routes"] and edge["demand_matches_routes"]
     assert 0 < edge["tasks"] < net["tasks"]
     assert 0 < edge["wire_edges_ripped"] < net["wire_edges_ripped"]
+
+
+@pytest.mark.gpu
+def test_ripup_modes_on_real_design(snap_ispd18_test5_weak):
+    """From whole routes of all overflow nets to selected branches, each step removes less."""
+    snap = snap_ispd18_test5_weak
+    net = ripup_check(snap, "net")
+    net_wire = ripup_check(snap, "net", eligible="wire")
+    every = ripup_check(snap, "edge-all")
+    every_any = ripup_check(snap, "edge-all", eligible="any")
+    edge = ripup_check(snap, "edge")
+    for result in (net, net_wire, every, every_any, edge):
+        print(result)
+        assert result["demand_matches_routes"]
+    # the nets with overflow in vias only make the difference between the candidates
+    assert net["candidates"] == every_any["candidates"] > net_wire["candidates"]
+    assert net_wire["candidates"] == every["candidates"] == edge["candidates"]
+    # by net, every candidate has a task; by edge without selection all of them change,
+    # and one with vias in overflow only may stay connected
+    assert net["tasks"] == net["changed"] == net["candidates"]
+    assert every["tasks"] == every["changed"] == every["candidates"]
+    assert every_any["changed"] == every_any["candidates"] >= every_any["tasks"] > every["tasks"]
+    assert edge["changed"] < edge["candidates"]
+    keys = ("wire_edges_ripped", "vias_ripped", "terminals")
+    for more, less in ((net, net_wire), (net_wire, every), (every, edge), (net, every_any),
+                       (every_any, every)):
+        assert all(more[k] > less[k] for k in keys)
 
 
 @pytest.mark.gpu

@@ -18,7 +18,6 @@
 #include "stages/boundary.h"
 #include "stages/ripup.h"
 #include "stages/rudy.h"
-#include "stages/sr.h"
 #include "trace/batch_dump.h"
 #include "trace/trace.h"
 
@@ -101,9 +100,12 @@ public:
         RipupResult rip;
         {
             const Timer timer(sum_.ripup_s);
-            rip = options_.ripup == "edge" ? ripupEdgeLevel(state_, SrParams{})
-                                            : ripupNetLevel(state_);
+            rip = ripUp(state_, {options_.ripup, options_.eligible, options_.srOrder});
         }
+        sum_.nets_candidate += rip.candidates;
+        sum_.nets_changed += rip.changed;
+        for (const RerouteTask& task : rip.tasks)
+            sum_.terminals += static_cast<int64_t>(task.terms.size());
         sum_.nets_rerouted += static_cast<int64_t>(rip.tasks.size());
         sum_.wire_edges_ripped += rip.rippedWireEdges;
         sum_.vias_ripped += rip.rippedVias;
@@ -416,8 +418,7 @@ std::string quoted(const std::string& text) {
 }  // namespace
 
 void checkOptions(const RouterOptions& options) {
-    if (options.ripup != "net" && options.ripup != "edge")
-        throw std::invalid_argument("--ripup must be net or edge");
+    checkRipupOptions({options.ripup, options.eligible, options.srOrder});
     if (options.boundary != "anbe") paddingOf(options.boundary);
     if (options.boundary != "anbe" && !options.anbeParams.empty())
         throw std::invalid_argument("--anbe-params needs --boundary anbe");
@@ -441,6 +442,8 @@ RouterSummary runRouter(State& state, const RouterOptions& options) {
     sum.variant = options.variant;
     sum.run_id = options.runId;
     sum.ripup = options.ripup;
+    sum.eligible = eligibleOf({options.ripup, options.eligible, options.srOrder});
+    if (options.ripup == "edge") sum.sr_order = options.srOrder;
     sum.boundary = options.boundary;
     sum.mode = options.mode;
     sum.gpu = options.gpu;
@@ -507,6 +510,8 @@ std::string toJson(const RouterSummary& s) {
     text("variant", s.variant);
     text("run_id", s.run_id);
     text("ripup", s.ripup);
+    text("eligible", s.eligible);
+    add("sr_order", s.sr_order ? quoted(*s.sr_order) : "null");
     text("boundary", s.boundary);
     text("mode", s.mode);
     number("gpu", s.gpu);
@@ -515,7 +520,10 @@ std::string toJson(const RouterSummary& s) {
     number("batch_cap", s.batch_cap);
     text("batch_order", s.batch_order);
     add("anbe_params", s.anbe_params ? toJson(*s.anbe_params) : "null");
+    number("nets_candidate", s.nets_candidate);
+    number("nets_changed", s.nets_changed);
     number("nets_rerouted", s.nets_rerouted);
+    number("terminals", s.terminals);
     number("wire_edges_ripped", s.wire_edges_ripped);
     number("vias_ripped", s.vias_ripped);
     number("batches", s.batches);

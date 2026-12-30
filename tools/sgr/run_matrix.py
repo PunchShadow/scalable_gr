@@ -82,6 +82,16 @@ ROUTERS = {
     "full_fwd": _sgr("edge", "anbe", "--batch-order", "forward"),
     "ss_cap100": _sgr("net", "pad=0", "--batch-cap", "100"),
     "full_cap100": _sgr("edge", "anbe", "--batch-cap", "100"),
+    # From ss to ss_sr one difference at a time: without the nets that have overflow in vias
+    # only (ss_wire), then the removal by edge instead of by net (ss_edge), then the selection
+    # (ss_sr). ss_edge_any is ss with the removal by edge alone.
+    "ss_wire": _sgr("net", "pad=0", "--eligible", "wire"),
+    "ss_edge": _sgr("edge-all", "pad=0"),
+    "ss_edge_any": _sgr("edge-all", "pad=0", "--eligible", "any"),
+    "ss_edge_anbe": _sgr("edge-all", "anbe"),
+    # the selection by the highest score of the moment instead of the queue
+    "ss_sr_exact": _sgr("edge", "pad=0", "--sr-order", "exact"),
+    "full_exact": _sgr("edge", "anbe", "--sr-order", "exact"),
 }
 MODES = ("timed", "trace")
 MAX_ROUTE_LEN_PER_PIN = 1040

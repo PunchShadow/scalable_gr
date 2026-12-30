@@ -18,12 +18,14 @@ struct NetWork {
     int net;
     RouteGraph graph;  // of the route at the start
     std::vector<char> alive;
+    std::vector<char> over;  // by edge, the overflow at the start; only without selection
     std::vector<int> wiresOnLayer;  // alive wire edges
     std::vector<double> p90;        // by layer, -1 until needed
     Box pins;                       // of all access points
     double tau, penalty;
     float ovflBefore;
     bool touched = false;
+    int firstCandidate = 0, candidates = 0;  // its range among those of the selective pass
 };
 
 Box pinBox(const Grid& g, const Net& net) {
@@ -149,12 +151,21 @@ struct Later {
     }
 };
 
+// What the removals of one EdgeRipup::rip() change for the scores of other edges.
+struct Changes {
+    std::vector<cell_t> wires;  // the wire edges whose demand is another; they may repeat
+    bool layerFreed = false;    // the net has lost its last wire on a layer
+};
+
 class EdgeRipup {
 public:
-    EdgeRipup(State& state, RipupResult& result) : state_(state), result_(result) {}
+    // `changes`, unless null, gets what every rip() changes, added to what it holds.
+    EdgeRipup(State& state, RipupResult& result, Changes* changes = nullptr)
+        : state_(state), result_(result), changes_(changes) {}
 
     // Removes the edge and, from both of its ends, what the removal leaves without use.
-    // Overflow is judged by the demand of the moment, after all removals so far.
+    // Overflow is judged by the demand of the moment, after all removals so far, unless the
+    // net has the marks of the start (NetWork::over).
     void rip(NetWork& w, int edge) {
         const RouteGraph& graph = w.graph;
         remove(w, edge);
@@ -169,7 +180,7 @@ public:
             // the inner node of a branch has one edge left; a Steiner point has more and
             // stays if two of them are free of overflow
             if (left_.size() > 1 && std::count_if(left_.begin(), left_.end(), [&](int e) {
-                    return !overflowed(graph.edges[e]);
+                    return !overflowed(w, e);
                 }) > 1)
                 continue;
             for (int e : left_) remove(w, e);
@@ -198,7 +209,9 @@ private:
                 }
     }
 
-    bool overflowed(const RouteGraph::Edge& e) const {
+    bool overflowed(const NetWork& w, int edge) const {
+        if (!w.over.empty()) return w.over[edge];
+        const RouteGraph::Edge& e = w.graph.edges[edge];
         return e.via ? viaOverflow(state_.snap, state_.demand, e.key)
                      : wireOverflow(state_.snap, state_.demand, e.key);
     }
@@ -207,28 +220,204 @@ private:
     // would keep the net on the edge and connect what the removal is to separate.
     void remove(NetWork& w, int edge) {
         const RouteGraph::Edge& e = w.graph.edges[edge];
+        const Grid& g = state_.snap.grid;
         w.alive[edge] = 0;
         if (e.via) {
             state_.demand.vias[e.key] -= e.mult;
             result_.rippedVias += e.mult;
+            if (!changes_) return;
+            // a via presses on the two wire edges at each of its cells
+            for (cell_t c : {e.key, g.up(e.key)})
+                for (cell_t wire : {c - 1, c})
+                    if (g.validEdge(wire)) changes_->wires.push_back(wire);
         } else {
-            const Grid& g = state_.snap.grid;
             state_.demand.wires[e.key] -= e.mult;
             result_.rippedWireEdges += e.mult;
-            --w.wiresOnLayer[e.key / (g.N * g.N)];
+            const bool last = --w.wiresOnLayer[e.key / (g.N * g.N)] == 0;
+            if (!changes_) return;
+            changes_->wires.push_back(e.key);
+            changes_->layerFreed |= last;
         }
     }
 
     State& state_;
     RipupResult& result_;
+    Changes* changes_;
     std::vector<int> nodes_, left_;
 };
 
-bool usesOverflowedWire(const State& state, const NetRoute& route) {
-    for (std::size_t i = 0; i < route.wires.size(); i += 2)
-        for (int k = 0; k < route.wires[i + 1]; ++k)
-            if (wireOverflow(state.snap, state.demand, route.wires[i] + k)) return true;
-    return false;
+// The queue of SrOrder::Lazy. The order depends on the scores and the ties of Later alone,
+// so it is the same in every run.
+void selectLazy(State& state, std::vector<NetWork>& works, std::vector<Candidate> candidates,
+                const SrParams& params, RipupResult& result) {
+    EdgeRipup ripup(state, result);
+    std::priority_queue<Candidate, std::vector<Candidate>, Later> heap(Later{},
+                                                                       std::move(candidates));
+    while (!heap.empty()) {
+        Candidate top = heap.top();
+        heap.pop();
+        NetWork& w = works[top.work];
+        if (!w.alive[top.edge]) continue;
+        const double now = scoreOf(state, w, w.graph.edges[top.edge].key, params).total;
+        if (now <= 0) continue;
+        // Only a score that has fallen goes back into the queue. One that has risen, as when
+        // other removals make room for a detour, keeps the place of its old value until it
+        // comes up.
+        if (now < top.score) {
+            top.score = now;
+            heap.push(top);
+            continue;
+        }
+        ripup.rip(w, top.edge);
+    }
+}
+
+// SrOrder::Rescan. A candidate without relief is dropped for good, since the demand of its
+// edge only falls; one that scores 0 for want of room stays, as room may come.
+void selectRescan(State& state, std::vector<NetWork>& works,
+                  const std::vector<Candidate>& candidates, const SrParams& params,
+                  RipupResult& result) {
+    EdgeRipup ripup(state, result);
+    std::vector<int> live(candidates.size());
+    for (std::size_t i = 0; i < live.size(); ++i) live[i] = static_cast<int>(i);
+    for (;;) {
+        int best = -1;
+        double bestScore = 0;
+        std::size_t kept = 0;
+        for (std::size_t k = 0; k < live.size(); ++k) {
+            const Candidate& c = candidates[live[k]];
+            const NetWork& w = works[c.work];
+            if (!w.alive[c.edge]) continue;
+            const SrScore s = scoreOf(state, w, w.graph.edges[c.edge].key, params);
+            if (s.relief == 0) continue;
+            live[kept++] = live[k];
+            // the candidates ascend by net and then edge, so the first of equal scores stays
+            if (s.total > bestScore) {
+                best = live[k];
+                bestScore = s.total;
+            }
+        }
+        live.resize(kept);
+        if (best < 0) return;
+        ripup.rip(works[candidates[best].work], candidates[best].edge);
+    }
+}
+
+// Calls f(cell) for the cells of the wire edges whose score reads the demand of wire edge
+// `a`: its own, those of the three tracks on either side at the same place (parallelRoom),
+// and those that start in the 3 x 3 GCells around it on the layers of the other direction
+// (perpendicularRoom).
+template <class F>
+void forDependents(const Grid& g, cell_t a, F f) {
+    int layer, x, y;
+    g.xyz(a, layer, x, y);
+    const int across = a / g.N % g.N;
+    for (int k = -3; k <= 3; ++k)
+        if (across + k >= 0 && across + k < g.acrossLen(layer)) f(a + k * g.N);
+    for (int l = 1; l < g.L; ++l) {
+        if (g.vertical(l) == g.vertical(layer)) continue;
+        for (int i = std::max(x - 1, 0); i <= std::min(x + 1, g.X - 1); ++i)
+            for (int j = std::max(y - 1, 0); j <= std::min(y + 1, g.Y - 1); ++j) f(g.idx(l, i, j));
+    }
+}
+
+// SrOrder::Exact. A queue as in selectLazy, whose top is never below a score of the moment:
+// after each removal the candidates whose score reads something that changed are scored
+// again, and those that have risen get a new place at once. `key` is the score of the latest
+// place of a candidate; its older places are passed over. Scores that have fallen are found
+// when they come up, as in selectLazy.
+void selectExact(State& state, std::vector<NetWork>& works,
+                 const std::vector<Candidate>& candidates, const SrParams& params,
+                 RipupResult& result) {
+    const Grid& g = state.snap.grid;
+    const int count = static_cast<int>(candidates.size());
+    const auto scoreNow = [&](int i) {
+        const NetWork& w = works[candidates[i].work];
+        return scoreOf(state, w, w.graph.edges[candidates[i].edge].key, params).total;
+    };
+    // the candidates on each wire edge, as a chain through `next`
+    std::vector<int32_t> first(g.cells(), -1), next(count, -1);
+    for (int i = count - 1; i >= 0; --i) {
+        const cell_t e = works[candidates[i].work].graph.edges[candidates[i].edge].key;
+        next[i] = std::exchange(first[e], i);
+    }
+
+    struct Place {
+        double score;
+        int candidate;  // these ascend by net and then edge
+    };
+    const auto later = [](const Place& a, const Place& b) {
+        return a.score != b.score ? a.score < b.score : a.candidate > b.candidate;
+    };
+    std::vector<double> key(count);
+    std::vector<Place> places(count);
+    for (int i = 0; i < count; ++i) places[i] = {key[i] = candidates[i].score, i};
+    std::priority_queue<Place, std::vector<Place>, decltype(later)> heap(later, std::move(places));
+
+    Changes changes;
+    EdgeRipup ripup(state, result, &changes);
+    std::vector<int> stale;
+    const auto unique = [](auto& values) {
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+    };
+    while (!heap.empty()) {
+        const Place top = heap.top();
+        heap.pop();
+        const Candidate& c = candidates[top.candidate];
+        NetWork& w = works[c.work];
+        if (!w.alive[c.edge] || top.score != key[top.candidate]) continue;
+        const double now = scoreNow(top.candidate);
+        if (now < top.score) {
+            // a score of 0 has no place, but gets one if it rises again
+            key[top.candidate] = now;
+            if (now > 0) heap.push({now, top.candidate});
+            continue;
+        }
+        if (now <= 0) continue;
+        ripup.rip(w, c.edge);
+
+        unique(changes.wires);
+        for (cell_t a : changes.wires)
+            forDependents(g, a, [&](cell_t e) {
+                for (int i = first[e]; i >= 0; i = next[i]) stale.push_back(i);
+            });
+        // a layer without a wire of the net is one more for its detours
+        if (changes.layerFreed)
+            for (int i = 0; i < w.candidates; ++i) stale.push_back(w.firstCandidate + i);
+        unique(stale);
+        for (int i : stale) {
+            if (!works[candidates[i].work].alive[candidates[i].edge]) continue;
+            const double score = scoreNow(i);
+            if (score > key[i]) heap.push({key[i] = score, i});
+        }
+        changes = {};
+        stale.clear();
+    }
+}
+
+// Puts the routes that are left into the state and makes the tasks.
+void finish(State& state, const std::vector<NetWork>& works, RipupResult& result) {
+    const Grid& g = state.snap.grid;
+    result.candidates = static_cast<int64_t>(works.size());
+    for (const NetWork& w : works) {
+        Net& net = state.nets[w.net];
+        result.changed += w.touched;
+        // an untouched net is still as it was at the start
+        if (!w.touched && connected(g, net)) continue;
+        const NetRoute before = std::exchange(net.route, w.graph.toRoute(w.alive));
+        RerouteTask task;
+        task.net = w.net;
+        // Every connected piece left becomes a terminal, also one that contains no pin, such
+        // as a loop whose connections to the pins have all gone: the paper makes a pin of
+        // each preserved component. The router then connects it again.
+        resetTerminals(task, g, net);
+        if (task.terms.size() < 2) continue;
+        task.ebox = task.box;
+        task.ovflBefore = w.ovflBefore;
+        task.ovflAfter = wireExcess(state, before);
+        result.tasks.push_back(std::move(task));
+    }
 }
 
 }  // namespace
@@ -246,10 +435,11 @@ RipupResult ripupEdgeLevel(State& state, const SrParams& params) {
     std::vector<NetWork> works;  // ascending net id
     std::vector<Candidate> candidates;
     std::vector<float> scratch;
+    const std::vector<char> candidate = candidateNets(state, Eligible::Wire);
     for (const Net& net : state.nets) {
-        if (net.noroute) continue;
-        if (!usesOverflowedWire(state, net.route) && connected(g, net)) continue;
+        if (!candidate[net.id]) continue;
         NetWork w = makeWork(state, net, params);
+        w.firstCandidate = static_cast<int>(candidates.size());
         for (std::size_t i = 0; i < w.graph.edges.size() && !w.graph.edges[i].via; ++i) {
             const cell_t e = w.graph.edges[i].key;
             if (!wireOverflow(state.snap, state.demand, e)) continue;
@@ -261,49 +451,41 @@ RipupResult ripupEdgeLevel(State& state, const SrParams& params) {
             candidates.push_back({scoreOf(state, w, e, params).total,
                                   static_cast<int>(works.size()), static_cast<int>(i)});
         }
+        w.candidates = static_cast<int>(candidates.size()) - w.firstCandidate;
+        works.push_back(std::move(w));
+    }
+
+    RipupResult result;
+    switch (params.order) {
+        case SrOrder::Lazy: selectLazy(state, works, std::move(candidates), params, result); break;
+        case SrOrder::Exact: selectExact(state, works, candidates, params, result); break;
+        case SrOrder::Rescan: selectRescan(state, works, candidates, params, result); break;
+    }
+    finish(state, works, result);
+    return result;
+}
+
+RipupResult ripupEdgeAll(State& state, Eligible eligible) {
+    const std::vector<char> candidate = candidateNets(state, eligible);
+    std::vector<NetWork> works;  // ascending net id
+    // all marks before the first removal: they are those of the demand at the start
+    for (const Net& net : state.nets) {
+        if (!candidate[net.id]) continue;
+        NetWork w = makeWork(state, net, SrParams{});
+        w.over.reserve(w.graph.edges.size());
+        for (const RouteGraph::Edge& e : w.graph.edges)
+            w.over.push_back(e.via ? viaOverflow(state.snap, state.demand, e.key)
+                                   : wireOverflow(state.snap, state.demand, e.key));
         works.push_back(std::move(w));
     }
 
     RipupResult result;
     EdgeRipup ripup(state, result);
-    std::priority_queue<Candidate, std::vector<Candidate>, Later> heap(Later{},
-                                                                       std::move(candidates));
-    while (!heap.empty()) {
-        Candidate top = heap.top();
-        heap.pop();
-        NetWork& w = works[top.work];
-        if (!w.alive[top.edge]) continue;
-        const double now = scoreOf(state, w, w.graph.edges[top.edge].key, params).total;
-        if (now <= 0) continue;
-        // Only a score that has fallen goes back into the queue. One that has risen, as when
-        // other removals make room for a detour, keeps the place of its old value until it
-        // comes up. The order depends on the scores and the ties of Later alone, so it is
-        // the same in every run.
-        if (now < top.score) {
-            top.score = now;
-            heap.push(top);
-            continue;
-        }
-        ripup.rip(w, top.edge);
-    }
-
-    for (const NetWork& w : works) {
-        Net& net = state.nets[w.net];
-        // an untouched net is still as it was at the start
-        if (!w.touched && connected(g, net)) continue;
-        const NetRoute before = std::exchange(net.route, w.graph.toRoute(w.alive));
-        RerouteTask task;
-        task.net = w.net;
-        // Every connected piece left becomes a terminal, also one that contains no pin, such
-        // as a loop whose connections to the pins have all gone: the paper makes a pin of
-        // each preserved component. The router then connects it again.
-        resetTerminals(task, g, net);
-        if (task.terms.size() < 2) continue;
-        task.ebox = task.box;
-        task.ovflBefore = w.ovflBefore;
-        task.ovflAfter = wireExcess(state, before);
-        result.tasks.push_back(std::move(task));
-    }
+    for (NetWork& w : works)
+        for (std::size_t i = 0; i < w.graph.edges.size(); ++i)
+            if (w.alive[i] && w.over[i] && (!w.graph.edges[i].via || eligible == Eligible::Any))
+                ripup.rip(w, static_cast<int>(i));
+    finish(state, works, result);
     return result;
 }
 

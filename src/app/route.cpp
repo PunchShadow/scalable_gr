@@ -59,6 +59,8 @@ RouterOptions routerOptions(const Options& given) {
         if (given.count(name)) value = given.at(name);
     };
     text("--ripup", o.ripup);
+    text("--eligible", o.eligible);
+    text("--sr-order", o.srOrder);
     text("--boundary", o.boundary);
     text("--mode", o.mode);
     text("--batch-order", o.batchOrder);
@@ -72,6 +74,7 @@ RouterOptions routerOptions(const Options& given) {
     o.gpu = intOption(given, "--gpu", o.gpu, 0);
     if (given.count("--dump-batch")) setDumpBatches(o, given.at("--dump-batch"));
     try {
+        checkRipupOptions({o.ripup, o.eligible, o.srOrder}, given.count("--eligible") > 0);
         checkOptions(o);
     } catch (const std::invalid_argument& error) {
         throw UsageError(error.what());
@@ -84,9 +87,9 @@ RouterOptions routerOptions(const Options& given) {
 int runRoute(const Args& args) {
     const Options given =
         parseOptions(args, {"--snapshot", "--out"},
-                     {"--ripup", "--boundary", "--rrr-iters", "--rounds", "--mode", "--gpu",
-                      "--run-id", "--variant", "--anbe-params", "--dump-batch", "--batch-cap",
-                      "--batch-order"});
+                     {"--ripup", "--eligible", "--sr-order", "--boundary", "--rrr-iters",
+                      "--rounds", "--mode", "--gpu", "--run-id", "--variant", "--anbe-params",
+                      "--dump-batch", "--batch-cap", "--batch-order"});
     const RouterOptions options = routerOptions(given);
     State state = loadState(given.at("--snapshot"));
     // before the long part, to fail early

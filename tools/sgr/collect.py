@@ -8,7 +8,11 @@ the timed runs, the dram columns from that of the trace run. A column that does 
 has no run is empty. rr_s is the time of the maze iterations; rr_s_std is the sample standard
 deviation (0 for one run), and rr_s_median, rr_s_min and rr_s_max are over the same timed
 runs; peak_gpu_mb is the largest of the runs, in MiB. peak_gpu_mb_min and peak_gpu_mb_max are
-over the timed runs too, and empty when there are fewer than two.
+over the timed runs too, and empty when there are fewer than two. The last columns are the
+sizes of the rip-up stage, summed over the iterations: the nets it looked at
+(nets_candidate), those that lost a wire or a via (nets_changed), the terminals of the nets
+it left unconnected, which are nets_rerouted, and what it removed. They are empty for GAMER
+and where the router did not report them yet.
 
 Timed runs of a scalable-gr variant must agree in eval.json, nets_rerouted, batches,
 max_batch, launches_total and the solution file; otherwise the nondeterministic column
@@ -38,11 +42,12 @@ COUNTS = ["nets_rerouted", "batches", "max_batch", "launches_total"]
 STAGES = ["ripup_s", "boundary_s", "batching_s", "maze_s"]
 DRAM = ["dram_read_B", "dram_write_B", "dram_read_dense_B", "dram_write_dense_B"]
 IN_PIN = ["vias_in_pin", "score_excl_pin"]
+RIPUP = ["nets_candidate", "nets_changed", "terminals", "wire_edges_ripped", "vias_ripped"]
 COLUMNS = (["design", "init", "router", "n_timed", *QUALITY, "rr_s_mean", "rr_s_std", *COUNTS[:3],
             "peak_gpu_mb", "launches_total", "nondeterministic", *IN_PIN,
             *[f"{name}_mean" for name in STAGES], "attachments", *DRAM, "trace_wall_s",
             "rr_s_median", "rr_s_min", "rr_s_max", "xplace_check", "ovfl_nets_xplace",
-            "empty_route_nets", "peak_gpu_mb_min", "peak_gpu_mb_max", "trace_differs"])
+            "empty_route_nets", "peak_gpu_mb_min", "peak_gpu_mb_max", "trace_differs", *RIPUP])
 EST_SHORTS_TOLERANCE = dict(rel_tol=1e-4, abs_tol=1e-6)
 
 
@@ -82,7 +87,7 @@ def _load(directory, gamer):
                   "attachments": summary["launches"].get("path")}
     else:
         values = {name: summary.get(name)
-                  for name in ["rr_s", *COUNTS, "attachments", *STAGES, *DRAM]}
+                  for name in ["rr_s", *COUNTS, "attachments", *STAGES, *DRAM, *RIPUP]}
     values["ovfl_nets_xplace"] = summary.get("ovfl_nets") if gamer else None
     values["peak_gpu_mb"] = summary["peak_gpu_bytes"] / 2**20
     values.update({name: result.get(name) for name in [*QUALITY, *IN_PIN, "empty_route_nets"]})
@@ -120,6 +125,8 @@ def row(design, init, router, directory):
             result.update(peak_gpu_mb_min=min(peaks), peak_gpu_mb_max=max(peaks))
     for name in STAGES:
         result[f"{name}_mean"] = _mean([run["values"].get(name) for run in timed])
+    for name in RIPUP:
+        result[name] = _mean([run["values"].get(name) for run in timed])
     if traces:
         result["trace_wall_s"] = traces[0]["wall_s"]
         for name in DRAM:

@@ -119,6 +119,12 @@ def test_design_sets():
     ("full_fwd", ["--boundary", "anbe", "--batch-order", "forward"]),
     ("ss_cap100", ["--boundary", "pad=0", "--batch-cap", "100"]),
     ("full_cap100", ["--ripup", "edge", "--boundary", "anbe", "--batch-cap", "100"]),
+    ("ss_wire", ["--ripup", "net", "--boundary", "pad=0", "--eligible", "wire"]),
+    ("ss_edge", ["--ripup", "edge-all", "--boundary", "pad=0"]),
+    ("ss_edge_any", ["--ripup", "edge-all", "--boundary", "pad=0", "--eligible", "any"]),
+    ("ss_edge_anbe", ["--ripup", "edge-all", "--boundary", "anbe"]),
+    ("ss_sr_exact", ["--ripup", "edge", "--boundary", "pad=0", "--sr-order", "exact"]),
+    ("full_exact", ["--ripup", "edge", "--boundary", "anbe", "--sr-order", "exact"]),
 ])
 def test_router_commands(router, expected, tmp_path):
     frozen = {"rounds": 7, "anbe": {}, "route_len_per_pin": 130}
@@ -131,6 +137,19 @@ def test_router_commands(router, expected, tmp_path):
     # only the variants named for it leave the default batch order and cap
     assert ("--batch-order" in pairs) == router.endswith("_fwd")
     assert ("--batch-cap" in pairs) == router.endswith("_cap100")
+    assert ("--eligible" in pairs) == (router in ("ss_wire", "ss_edge_any"))
+    assert ("--sr-order" in pairs) == router.endswith("_exact")
+
+
+def test_the_measured_variants_are_as_they_were():
+    """What the frozen comparison ran: new variants come after them and leave them alone."""
+    assert list(run_matrix.ROUTERS)[:11] == [
+        "gamer", "ss", "ss_sr", "ss_anbe", "full", "ss_pad1", "ss_pad2", "ss_fwd", "full_fwd",
+        "ss_cap100", "full_cap100"]
+    assert run_matrix.ROUTERS["ss"] == ["--ripup", "net", "--boundary", "pad=0"]
+    assert run_matrix.ROUTERS["ss_sr"] == ["--ripup", "edge", "--boundary", "pad=0"]
+    assert run_matrix.ROUTERS["ss_anbe"] == ["--ripup", "net", "--boundary", "anbe"]
+    assert run_matrix.ROUTERS["full"] == ["--ripup", "edge", "--boundary", "anbe"]
 
 
 def test_frozen_anbe_parameters_reach_the_router(tmp_path):
@@ -502,6 +521,19 @@ def test_collect_maps_the_columns(sandbox, monkeypatch):
     assert float(gamer["peak_gpu_mb"]) == 2.0
     assert float(ss["trace_wall_s"]) > 0 and float(gamer["trace_wall_s"]) > 0
     assert list(ss) == collect.COLUMNS
+    # the sizes of the rip-up stage: not in this report, and never for GAMER
+    assert [ss[k] for k in collect.RIPUP] == [gamer[k] for k in collect.RIPUP] == [""] * 5
+
+
+def test_collect_has_the_sizes_of_the_ripup_stage(sandbox, monkeypatch):
+    sizes = {"nets_candidate": 9, "nets_changed": 8, "terminals": 21, "wire_edges_ripped": 70,
+             "vias_ripped": 30}
+    stub_router(monkeypatch, lambda c, n: {**good_report(c, n), **sizes})
+    assert matrix(routers="ss,gamer", repeats="2") == 0
+    code, rows, _ = table(sandbox)
+    assert code == 0 and collect.COLUMNS[-5:] == collect.RIPUP == list(sizes)
+    assert [rows["ss"][k] for k in sizes] == [str(v) for v in sizes.values()]
+    assert [rows["gamer"][k] for k in sizes] == [""] * 5
 
 
 def test_collect_has_the_median_and_range_of_rr_s(sandbox, monkeypatch):
@@ -511,7 +543,8 @@ def test_collect_has_the_median_and_range_of_rr_s(sandbox, monkeypatch):
     assert matrix(routers="full", modes="trace") == 0  # no timed run
     _, rows, _ = table(sandbox)
     names = ["rr_s_median", "rr_s_min", "rr_s_max"]
-    assert collect.COLUMNS[-9:-6] == names  # before the columns of the checks
+    first = collect.COLUMNS.index("xplace_check")  # before the columns of the checks
+    assert collect.COLUMNS[first - 3:first] == names
     assert [float(rows["ss"][name]) for name in names] == [3.0, 2.0, 7.0]
     assert [rows["full"][name] for name in names] == ["", "", ""]
 

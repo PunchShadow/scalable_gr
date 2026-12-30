@@ -13,6 +13,7 @@
 #include "core/state.h"
 #include "stages/anbe.h"
 #include "stages/ripup.h"
+#include "stages/ripup_stage.h"
 #include "trace/traffic.h"
 
 namespace sgr {
@@ -21,6 +22,8 @@ namespace sgr {
 // --dump-batch sets the two dump fields.
 struct RouterOptions {
     std::string ripup = "net";
+    std::string eligible;          // see RipupOptions, as ripup and srOrder
+    std::string srOrder = "lazy";
     std::string boundary = "pad=0";
     int rrrIters = 1;
     int rounds = 5;
@@ -42,11 +45,17 @@ struct RouterOptions {
 // The content of summary.json. Times are wall-clock seconds.
 struct RouterSummary {
     std::string design, init, variant, run_id, ripup, boundary, mode;
+    std::string eligible;                 // as used: wire or any
+    std::optional<std::string> sr_order;  // of the selective pass only
     int gpu = 0, rrr_iters = 0, rounds = 0, batch_cap = 0;
     std::string batch_order;
     std::optional<AnbeParams> anbe_params;  // as used, layerWeight filled in; for "anbe" only
-    // Sums over the iterations.
-    int64_t nets_rerouted = 0, wire_edges_ripped = 0, vias_ripped = 0;
+    // Sums over the iterations. Of the candidates of the rip-up stage (nets_candidate), those
+    // that lost a wire or a via are nets_changed, and those left unconnected, which get a
+    // task, are nets_rerouted. `terminals` are those of the tasks before any retry: every
+    // task needs one attachment less than it has terminals.
+    int64_t nets_candidate = 0, nets_changed = 0, nets_rerouted = 0, terminals = 0;
+    int64_t wire_edges_ripped = 0, vias_ripped = 0;
     int64_t batches = 0, max_batch = 0;
     int64_t attachments = 0;  // terminals attached, over all nets
     int64_t requeued = 0;     // a net that is requeued twice counts twice

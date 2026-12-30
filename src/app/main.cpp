@@ -24,11 +24,15 @@ constexpr Command COMMANDS[] = {
      sgr::runCostDump},
     {"replay", "--dump F [--verify] [--check-cpu] [--repeat K [--out J.json]] [--gpu 0]",
      sgr::runReplay},
-    {"ripup-check", "--snapshot S [--ripup edge|net]", sgr::runRipupCheck},
+    {"ripup-check",
+     "--snapshot S [--ripup edge|net|edge-all] [--eligible wire|any]\n"
+     "      [--sr-order lazy|exact|rescan]",
+     sgr::runRipupCheck},
     {"route",
-     "--snapshot S --out DIR [--ripup net|edge] [--boundary pad=K|anbe] [--rrr-iters 1]\n"
-     "      [--rounds 5] [--mode timed|trace] [--gpu 0] [--run-id ID] [--variant NAME]\n"
-     "      [--anbe-params F] [--dump-batch first|largest|RR:B,...]\n"
+     "--snapshot S --out DIR [--ripup net|edge|edge-all] [--eligible wire|any]\n"
+     "      [--sr-order lazy|exact|rescan] [--boundary pad=K|anbe] [--rrr-iters 1]\n"
+     "      [--rounds 5] [--mode timed|trace] [--gpu 0] [--run-id ID]\n"
+     "      [--variant NAME] [--anbe-params F] [--dump-batch first|largest|RR:B,...]\n"
      "      [--batch-cap 0] [--batch-order reverse|forward]",
      sgr::runRoute},
 };

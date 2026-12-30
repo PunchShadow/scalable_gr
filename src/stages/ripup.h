@@ -31,9 +31,19 @@ void cover(Box& box, const Grid& g, const std::vector<cell_t>& cells);
 // Covers nothing yet.
 inline Box emptyBox(const Grid& g) { return {g.X, g.Y, -1, -1}; }
 
+// The overflow that makes a net a candidate of a rip-up pass.
+enum class Eligible {
+    Wire,  // of a wire edge of its route
+    Any,   // or of a via of it, as in overflowNets()
+};
+
 struct RipupResult {
     std::vector<RerouteTask> tasks;  // ascending net id
     int64_t rippedWireEdges = 0, rippedVias = 0;
+    // The nets the pass looked at, see candidateNets(), and those of them that lost a wire
+    // edge or a via. A changed net that is still connected has no task; a candidate that
+    // was not connected before has one even if it lost nothing.
+    int64_t candidates = 0, changed = 0;
 };
 
 // The distinct wire edges of the route, ascending.
@@ -44,9 +54,13 @@ float wireExcess(const Snapshot& snap, const Demand& demand, const std::vector<c
 // The overflow on the distinct wire edges of the route, under the state's demand.
 float wireExcess(const State& state, const NetRoute& route);
 
-// Removes the whole route of every overflowNets() net that is not noroute. The
-// terminals are the pins in their original order and ebox is box.
-RipupResult ripupNetLevel(State& state);
+// By net: it is not noroute, and its route has overflow of that kind or does not connect
+// its pins. With Eligible::Any these are the overflowNets() that are not noroute.
+std::vector<char> candidateNets(const State& state, Eligible eligible);
+
+// Removes the whole route of every candidate. The terminals are the pins in their original
+// order and ebox is box.
+RipupResult ripupNetLevel(State& state, Eligible eligible = Eligible::Any);
 
 // Connected pieces of the net's current route and the pins on them; a pin no
 // route touches is its own terminal. Most cells first, then lowest cell. A

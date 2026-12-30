@@ -439,9 +439,13 @@ TEST_CASE("SS routes S1 to a connected, consistent solution") {
     requireRouted(st);
     REQUIRE(st.nets[3].route.wires == stateFromS1().nets[3].route.wires);  // not ripped up
     REQUIRE(st.nets[3].route.vias == stateFromS1().nets[3].route.vias);
+    REQUIRE((s.eligible == "any" && !s.sr_order));
+    // net 5 has no route to lose
+    REQUIRE((s.nets_candidate == 4 && s.nets_changed == 3));
     REQUIRE(s.wire_edges_ripped == 26);
     REQUIRE(s.vias_ripped == 14);
-    REQUIRE(s.attachments == 5);  // three nets of two pins, one of three
+    REQUIRE(s.terminals == 9);    // three nets of two pins, one of three
+    REQUIRE(s.attachments == 5);  // each net one less than it has terminals
     REQUIRE(s.requeued == 0);
     // nets 0, 1 and 2 share cells of the row y = 1; net 5 overlaps net 2 and joins net 0
     REQUIRE(s.batches == 3);
@@ -467,11 +471,54 @@ TEST_CASE("edge-level rip-up routes S1 to a connected, consistent solution") {
     State st = stateFromS1();
     const RouterSummary s = runRouter(st, opts("edge", "pad=0"));
     REQUIRE(s.ripup == "edge");
-    REQUIRE(s.nets_rerouted == 3);
+    REQUIRE((s.eligible == "wire" && s.sr_order == std::string("lazy")));
+    REQUIRE((s.nets_candidate == 4 && s.nets_changed == 2));
+    REQUIRE(s.nets_rerouted == 3);  // those and net 5, which has no route
     REQUIRE(s.failed_nets == 0);
     REQUIRE(s.wire_edges_ripped < 26);
+    REQUIRE(s.attachments == s.terminals - s.nets_rerouted);
     requireRouted(st);
     REQUIRE(st.nets[1].route.wires == stateFromS1().nets[1].route.wires);  // spared
+}
+
+TEST_CASE("the other orders of the selective pass route S1 as well") {
+    State st = stateFromS1();
+    RouterOptions o = opts("edge", "pad=0");
+    o.srOrder = GENERATE("exact", "rescan");
+    const RouterSummary s = runRouter(st, o);
+    REQUIRE(s.sr_order == o.srOrder);
+    REQUIRE((s.nets_candidate == 4 && s.failed_nets == 0));
+    REQUIRE((s.nets_changed == 2 && s.nets_rerouted == 3));
+    requireRouted(st);
+}
+
+TEST_CASE("edge-level rip-up without selection routes S1 and spares no candidate") {
+    State st = stateFromS1();
+    RouterOptions o = opts("edge-all", "pad=0");
+    o.eligible = GENERATE("", "wire", "any");
+    const RouterSummary s = runRouter(st, o);
+    REQUIRE(s.ripup == "edge-all");
+    REQUIRE(s.eligible == (o.eligible.empty() ? "wire" : o.eligible));
+    REQUIRE_FALSE(s.sr_order);
+    REQUIRE((s.nets_candidate == 4 && s.nets_changed == 3 && s.nets_rerouted == 4));
+    REQUIRE(s.failed_nets == 0);
+    // S1's routes are single wires, which have no part free of overflow to keep (for one
+    // that has, see test_ripup_modes.cpp): as much as by net, more than the selection
+    REQUIRE((s.wire_edges_ripped == 26 && s.vias_ripped == 14 && s.terminals == 9));
+    State selective = stateFromS1();
+    REQUIRE(s.wire_edges_ripped > runRouter(selective, opts("edge", "pad=0")).wire_edges_ripped);
+    REQUIRE(s.attachments == s.terminals - s.nets_rerouted);
+    requireRouted(st);
+}
+
+TEST_CASE("net-level rip-up of the nets with a wire in overflow routes S1") {
+    State st = stateFromS1();
+    RouterOptions o = opts("net", "pad=0");
+    o.eligible = "wire";
+    const RouterSummary s = runRouter(st, o);
+    REQUIRE(s.eligible == "wire");
+    REQUIRE((s.nets_candidate == 4 && s.nets_rerouted == 4 && s.terminals == 9));  // as with any
+    requireRouted(st);
 }
 
 TEST_CASE("adaptive boundaries route S1 in batches of disjoint boxes") {
@@ -735,6 +782,20 @@ TEST_CASE("router options are checked") {
         requireSameRoutes(st, stateFromS1());
     };
     fails(opts("all", "pad=0"), "--ripup must be");
+    RouterOptions rip = opts("net", "pad=0");
+    rip.eligible = "via";
+    fails(rip, "--eligible must be");
+    rip = opts("edge", "pad=0");
+    rip.eligible = "any";
+    fails(rip, "--eligible any needs");
+    rip = opts("edge", "pad=0");
+    rip.srOrder = "eager";
+    fails(rip, "--sr-order must be");
+    for (const char* other : {"net", "edge-all"}) {
+        rip = opts(other, "pad=0");
+        rip.srOrder = "exact";
+        fails(rip, "--sr-order needs --ripup edge");
+    }
     for (const char* boundary : {"pad", "pad=", "pad=-1", "pad=1x", "", "box"})
         fails(opts("net", boundary), "--boundary must be");
     RouterOptions o;

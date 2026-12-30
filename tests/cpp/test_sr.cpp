@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
 
 #include "stages/sr.h"
 #include "state_helpers.h"
@@ -61,6 +62,75 @@ Net straight(int x0, int x1, int y) {
     n.route.wires = {G.idx(2, x0, y), x1 - x0};
     n.route.vias = {pin(x0, y), G.idx(1, x0, y), pin(x1, y), G.idx(1, x1, y)};
     return n;
+}
+
+SrParams inOrder(SrOrder order) {
+    SrParams params;
+    params.order = order;
+    return params;
+}
+
+// Adds copies of the edge to the route, up to `count` uses.
+void times(Net& n, cell_t e, int count) {
+    for (int i = 1; i < count; ++i) n.route.wires.insert(n.route.wires.end(), {e, 1});
+}
+
+// Vias at (x, y) from layer `from` up to layer `to`.
+void stack(Net& n, int x, int y, int from, int to) {
+    for (int l = from; l < to; ++l) n.route.vias.push_back(G.idx(l, x, y));
+}
+
+// A wire on layer l from (x, y) over `length` edges, along x on an even layer, else along y.
+void wire(Net& n, int l, int x, int y, int length) {
+    n.route.wires.insert(n.route.wires.end(), {G.idx(l, x, y), length});
+}
+
+// Nets of one, two or three wires with pins at their ends, some edges used several times, on
+// a layout where about two edges in five are narrow and some hold fixed wires.
+State randomState(std::mt19937& rng) {
+    const auto below = [&](int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); };
+    const auto between = [&](int lo, int hi) { return lo + below(hi - lo + 1); };
+    std::vector<Net> nets(between(20, 60));
+    for (Net& n : nets) {
+        const int h = 2 * between(1, 2), v = 2 * between(0, 1) + 1;  // a layer of each direction
+        const int x0 = between(0, G.X - 3), x1 = between(x0 + 1, G.X - 1);
+        const int y0 = between(0, G.Y - 3), y1 = between(y0 + 1, G.Y - 1);
+        const int shape = below(4);
+        if (shape == 0) {  // along x
+            n.pins = {{pin(x0, y0)}, {pin(x1, y0)}};
+            wire(n, h, x0, y0, x1 - x0);
+            stack(n, x0, y0, 0, h);
+            stack(n, x1, y0, 0, h);
+        } else if (shape == 1) {  // along y
+            n.pins = {{pin(x0, y0)}, {pin(x0, y1)}};
+            wire(n, v, x0, y0, y1 - y0);
+            stack(n, x0, y0, 0, v);
+            stack(n, x0, y1, 0, v);
+        } else {  // a corner at (x1, y0), and for shape 3 a third pin on the way to it
+            n.pins = {{pin(x0, y0)}, {pin(x1, y1)}};
+            wire(n, h, x0, y0, x1 - x0);
+            wire(n, v, x1, y0, y1 - y0);
+            stack(n, x0, y0, 0, h);
+            stack(n, x1, y0, std::min(h, v), std::max(h, v));
+            stack(n, x1, y1, 0, v);
+            if (shape == 3) {
+                const int x = between(x0, x1);
+                n.pins.push_back({pin(x, y0)});
+                stack(n, x, y0, 0, h);
+            }
+        }
+        for (int i = below(3); i > 0; --i) {
+            const std::size_t w = 2 * static_cast<std::size_t>(below(2)) % n.route.wires.size();
+            times(n, n.route.wires[w] + below(n.route.wires[w + 1]), between(2, 4));
+        }
+    }
+    State st = stateWith(std::move(nets));
+    for (cell_t e = 0; e < G.cells(); ++e) {
+        if (!G.validEdge(e)) continue;
+        if (below(5) < 3) st.snap.capacity[e] = 0.3f + 0.1f * below(60);
+        if (below(10) == 0) st.snap.fixedUsage[e] = 0.5f * between(1, 4);
+    }
+    return st;
 }
 
 // Four pins: A (1, 4), B (3, 4) and C (9, 4) on a trunk on layer 2, D (5, 8) at the end of
@@ -300,10 +370,11 @@ TEST_CASE("net that stays connected yields no task") {
 }
 
 TEST_CASE("equal scores: the lowest net goes first") {
+    const SrOrder order = GENERATE(SrOrder::Lazy, SrOrder::Exact, SrOrder::Rescan);
     const Net n = straight(1, 9, 4);
     State st = stateWith({n, n, n, n, n});
     st.snap.capacity[G.idx(2, 5, 4)] = 4;  // five uses, the target is 1.2
-    const RipupResult r = ripupEdgeLevel(st, {});
+    const RipupResult r = ripupEdgeLevel(st, inOrder(order));
     REQUIRE(netIds(r.tasks) == std::vector<int>{0, 1, 2, 3});
     REQUIRE(st.nets[4].route.wires == n.route.wires);
     requireConsistent(st, r);
@@ -321,7 +392,8 @@ TEST_CASE("a score that has fallen goes back into the queue") {
     REQUIRE(score.total > srScore(st, 1, right, {}).total);
     // So net 1 is next, then net 2. By its first score net 2 would be next, which would
     // relieve the right edge as well and spare net 1.
-    const RipupResult r = ripupEdgeLevel(st, {});
+    const SrOrder order = GENERATE(SrOrder::Lazy, SrOrder::Exact, SrOrder::Rescan);
+    const RipupResult r = ripupEdgeLevel(st, inOrder(order));
     REQUIRE(netIds(r.tasks) == std::vector<int>{0, 1, 2});
     requireConsistent(st, r);
 }
@@ -423,4 +495,197 @@ TEST_CASE("a kept piece without a pin becomes a terminal") {
     REQUIRE(terms[0].cells.size() == 12);  // three cells on each side of the loop
     for (cell_t c : {pin(1, 4), pin(9, 4)}) REQUIRE_FALSE(holds(terms[0], c));
     requireConsistent(st, r);
+}
+
+TEST_CASE("a score that has risen is seen at once only in the exact order") {
+    // Net 0 goes first and frees the track of `full`, three rows from the edge `own` of net
+    // 2. That makes room beside `own`, whose score rises past that of net 1 on `both`.
+    // Whichever of nets 1 and 2 goes next: net 2 takes its three uses of `both` away and
+    // spares net 1, net 1 leaves net 2 on both of its edges.
+    const cell_t first = G.idx(2, 3, 5), full = G.idx(2, 9, 5);
+    const cell_t both = G.idx(2, 5, 2), own = G.idx(2, 9, 2);
+    Net above = straight(2, 11, 5);
+    times(above, first, 10);
+    const Net longer = straight(0, 8, 2);
+    Net shorter = straight(4, 11, 2);
+    times(shorter, both, 3);
+    times(shorter, own, 6);
+    State st = stateWith({above, longer, shorter});
+    st.snap.capacity[first] = 0.5f;
+    st.snap.capacity[full] = 1;      // one use: full, without overflow
+    st.snap.capacity[both] = 3.4f;   // four uses; the target is 1.02
+    st.snap.capacity[own] = 5.35f;   // six uses
+    REQUIRE_FALSE(wireOverflow(st.snap, st.demand, full));
+    const double before = srScore(st, 2, own, {}).total, other = srScore(st, 1, both, {}).total;
+    REQUIRE(srScore(st, 0, first, {}).total > other);
+    REQUIRE(other > before);
+    REQUIRE(other > srScore(st, 2, both, {}).total);
+
+    State later = st;  // without net 0
+    applyRoute(later.demand, later.nets[0].route, -1);
+    REQUIRE(srScore(later, 2, own, {}).total > srScore(later, 1, both, {}).total);
+    REQUIRE(srScore(later, 2, own, {}).total > before);
+
+    SECTION("lazy: the older score of net 2 keeps it behind net 1") {
+        const RipupResult r = ripupEdgeLevel(st, {});
+        REQUIRE(netIds(r.tasks) == std::vector<int>{0, 1, 2});
+        REQUIRE(r.rippedWireEdges == 18 + 8 + 14);
+        requireConsistent(st, r);
+    }
+    SECTION("the highest score of the moment") {
+        const SrOrder order = GENERATE(SrOrder::Exact, SrOrder::Rescan);
+        const RipupResult r = ripupEdgeLevel(st, inOrder(order));
+        REQUIRE(netIds(r.tasks) == std::vector<int>{0, 2});
+        REQUIRE(r.rippedWireEdges == 18 + 14);
+        REQUIRE(st.nets[1].route.wires == longer.route.wires);
+        REQUIRE((r.candidates == 3 && r.changed == 2));
+        requireConsistent(st, r);
+    }
+}
+
+TEST_CASE("a layer that a net has left counts for its other edges at once in the exact order") {
+    // Net 1 has a trunk on layer 2 and a branch on layer 3, whose edge `up` goes first.
+    // Around its edge `own` layer 1 is blocked, so that layer 3 is the only one for a detour,
+    // and it counts only once the net has no wire there: the score of `own` rises past that
+    // of net 0 on `both`, although nothing near `own` has changed. Whichever goes next: net 1
+    // takes its three uses of `both` away with the trunk and spares net 0, net 0 does not
+    // spare net 1.
+    const cell_t both = G.idx(2, 5, 2), own = G.idx(2, 9, 2), up = G.idx(3, 4, 4);
+    Net longer = straight(0, 8, 2);  // with a third pin, far away
+    longer.pins.push_back({pin(0, 9)});
+    wire(longer, 1, 0, 2, 7);
+    longer.route.vias.push_back(pin(0, 9));
+    Net tree = straight(4, 11, 2);
+    tree.pins.push_back({pin(4, 6)});
+    wire(tree, 3, 4, 2, 4);
+    tree.route.vias.push_back(G.idx(2, 4, 2));
+    stack(tree, 4, 6, 0, 3);
+    times(tree, both, 3);
+    times(tree, own, 6);
+    times(tree, up, 10);
+    State st = stateWith({longer, tree});
+    st.snap.capacity[both] = 3.4f;  // four uses; the target is 1.02
+    st.snap.capacity[own] = 2.3f;
+    st.snap.capacity[up] = 0.5f;
+    for (int x = 8; x <= 10; ++x)
+        for (int y = 1; y <= 3; ++y) st.snap.capacity[G.idx(1, x, y)] = 0;
+    const double before = srScore(st, 1, own, {}).total, other = srScore(st, 0, both, {}).total;
+    REQUIRE(srScore(st, 1, own, {}).perpendicular == 0);
+    REQUIRE(srScore(st, 1, up, {}).total > other);
+    REQUIRE(other > before);
+    REQUIRE(other > srScore(st, 1, both, {}).total);
+
+    State later = st;  // without the branch
+    later.nets[1].route = straight(4, 11, 2).route;
+    times(later.nets[1], both, 3);
+    times(later.nets[1], own, 6);
+    later.demand = rebuildDemand(later);
+    REQUIRE(srScore(later, 1, own, {}).perpendicular == 1);
+    REQUIRE(srScore(later, 1, own, {}).total > srScore(later, 0, both, {}).total);
+
+    SECTION("lazy") {
+        const RipupResult r = ripupEdgeLevel(st, {});
+        REQUIRE(netIds(r.tasks) == std::vector<int>{0, 1});
+        requireConsistent(st, r);
+    }
+    SECTION("the highest score of the moment") {
+        const SrOrder order = GENERATE(SrOrder::Exact, SrOrder::Rescan);
+        const RipupResult r = ripupEdgeLevel(st, inOrder(order));
+        REQUIRE(netIds(r.tasks) == std::vector<int>{1});
+        REQUIRE(st.nets[0].route.wires == longer.route.wires);
+        REQUIRE((r.candidates == 2 && r.changed == 1));
+        requireConsistent(st, r);
+    }
+}
+
+TEST_CASE("a via that goes makes room as well, which the exact order sees at once") {
+    // Net 0 runs up x = 9 on layer 1 from a pin at (9, 3), with one via there. That via
+    // presses on the edge `gap` below it, which is the only room for a detour around the edge
+    // `own` of net 2: the layers of the other direction have no capacity there otherwise.
+    // No wire of net 0 is near `own`. When net 0 goes, its via goes, `gap` is free, and the
+    // score of `own` rises past that of net 1 on `both`; from there on as in the test above.
+    const cell_t up = G.idx(1, 9, 4), gap = G.idx(1, 9, 2);
+    const cell_t both = G.idx(2, 5, 1), own = G.idx(2, 9, 1);
+    Net column{};
+    column.pins = {{pin(9, 3)}, {pin(9, 9)}};
+    wire(column, 1, 9, 3, 6);
+    column.route.vias = {pin(9, 3), pin(9, 9)};
+    times(column, up, 10);
+    const Net longer = straight(0, 8, 1);
+    Net shorter = straight(4, 11, 1);
+    times(shorter, both, 3);
+    times(shorter, own, 10);
+    State st = stateWith({column, longer, shorter});
+    st.snap.capacity[up] = 0.5f;
+    st.snap.capacity[both] = 3.4f;  // four uses; the target is 1.02
+    st.snap.capacity[own] = 2;
+    for (int x = 8; x <= 10; ++x)
+        for (int y = 0; y <= 2; ++y)
+            st.snap.capacity[G.idx(1, x, y)] = st.snap.capacity[G.idx(3, x, y)] = 0;
+    st.snap.capacity[gap] = 1;  // less than the via alone presses on it
+    REQUIRE(st.demand.wires[gap] == 0);
+    REQUIRE(wireOverflow(st.snap, st.demand, gap));
+    const double before = srScore(st, 2, own, {}).total, other = srScore(st, 1, both, {}).total;
+    REQUIRE(srScore(st, 2, own, {}).perpendicular == 0);
+    REQUIRE(srScore(st, 0, up, {}).total > other);
+    REQUIRE(other > before);
+    REQUIRE(other > srScore(st, 2, both, {}).total);
+
+    State later = st;  // without net 0
+    applyRoute(later.demand, later.nets[0].route, -1);
+    REQUIRE(wireDemand(later.snap, later.demand, gap) == 0);
+    REQUIRE(srScore(later, 2, own, {}).perpendicular == Approx(1.0 / 9));
+    REQUIRE(srScore(later, 2, own, {}).parallel == srScore(st, 2, own, {}).parallel);
+    REQUIRE(srScore(later, 2, own, {}).total > srScore(later, 1, both, {}).total);
+
+    SECTION("lazy") {
+        const RipupResult r = ripupEdgeLevel(st, {});
+        REQUIRE(netIds(r.tasks) == std::vector<int>{0, 1, 2});
+        REQUIRE((r.rippedWireEdges == 15 + 8 + 18 && r.rippedVias == 2 + 4 + 4));
+        requireConsistent(st, r);
+    }
+    SECTION("the highest score of the moment") {
+        const SrOrder order = GENERATE(SrOrder::Exact, SrOrder::Rescan);
+        const RipupResult r = ripupEdgeLevel(st, inOrder(order));
+        REQUIRE(netIds(r.tasks) == std::vector<int>{0, 2});
+        REQUIRE((r.rippedWireEdges == 15 + 18 && r.rippedVias == 2 + 4));
+        REQUIRE(st.nets[1].route.wires == longer.route.wires);
+        requireConsistent(st, r);
+    }
+}
+
+TEST_CASE("the exact order removes what scoring every candidate again removes") {
+    std::mt19937 rng(20261230);
+    int differs = 0, removals = 0;
+    for (int round = 0; round < 1000; ++round) {
+        const State start = randomState(rng);
+        State exact = start, rescan = start, lazy = start;
+        // a high target, so that which nets are spared depends on the order
+        SrParams params;
+        params.ut = round % 3 == 0 ? 0.3f : 0.9f;
+        const auto with = [&](SrOrder order) {
+            params.order = order;
+            return params;
+        };
+        const RipupResult a = ripupEdgeLevel(exact, with(SrOrder::Exact));
+        const RipupResult b = ripupEdgeLevel(rescan, with(SrOrder::Rescan));
+        const RipupResult c = ripupEdgeLevel(lazy, with(SrOrder::Lazy));
+        CAPTURE(round);
+        REQUIRE((exact.demand.wires == rescan.demand.wires));
+        REQUIRE((exact.demand.vias == rescan.demand.vias));
+        for (std::size_t n = 0; n < start.nets.size(); ++n) {
+            REQUIRE(exact.nets[n].route.wires == rescan.nets[n].route.wires);
+            REQUIRE(exact.nets[n].route.vias == rescan.nets[n].route.vias);
+        }
+        REQUIRE(netIds(a.tasks) == netIds(b.tasks));
+        REQUIRE((a.rippedWireEdges == b.rippedWireEdges && a.rippedVias == b.rippedVias));
+        REQUIRE((a.candidates == b.candidates && a.changed == b.changed));
+        requireConsistent(exact, a);
+        requireConsistent(lazy, c);
+        differs += lazy.demand.wires != exact.demand.wires;
+        removals += a.rippedWireEdges > 0;
+    }
+    // the cases do exercise the pass, and the difference between the orders
+    REQUIRE(removals > 900);
+    REQUIRE(differs > 5);
 }

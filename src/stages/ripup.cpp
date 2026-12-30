@@ -47,12 +47,31 @@ float wireExcess(const State& state, const NetRoute& route) {
     return wireExcess(state.snap, state.demand, wireEdges(route));
 }
 
-RipupResult ripupNetLevel(State& state) {
-    const std::vector<char> overflow = overflowNets(state);
+std::vector<char> candidateNets(const State& state, Eligible eligible) {
+    const Snapshot& s = state.snap;
+    const auto overflowed = [&](const NetRoute& route) {
+        for (std::size_t i = 0; i < route.wires.size(); i += 2)
+            for (int k = 0; k < route.wires[i + 1]; ++k)
+                if (wireOverflow(s, state.demand, route.wires[i] + k)) return true;
+        if (eligible == Eligible::Any)
+            for (cell_t c : route.vias)
+                if (viaOverflow(s, state.demand, c)) return true;
+        return false;
+    };
+    std::vector<char> result(state.nets.size());
+    for (std::size_t n = 0; n < state.nets.size(); ++n) {
+        const Net& net = state.nets[n];
+        result[n] = !net.noroute && (overflowed(net.route) || !connected(s.grid, net));
+    }
+    return result;
+}
+
+RipupResult ripupNetLevel(State& state, Eligible eligible) {
+    const std::vector<char> candidate = candidateNets(state, eligible);
     RipupResult result;
     for (std::size_t n = 0; n < state.nets.size(); ++n) {
         const Net& net = state.nets[n];
-        if (!overflow[n] || net.noroute) continue;
+        if (!candidate[n]) continue;
         RerouteTask task;
         task.net = static_cast<int>(n);
         for (const auto& pin : net.pins) {
@@ -67,8 +86,10 @@ RipupResult ripupNetLevel(State& state) {
 
     std::vector<NetRoute> ripped;
     ripped.reserve(result.tasks.size());
+    result.candidates = static_cast<int64_t>(result.tasks.size());
     for (const RerouteTask& task : result.tasks) {
         NetRoute& route = state.nets[task.net].route;
+        result.changed += !route.wires.empty() || !route.vias.empty();
         applyRoute(state.demand, route, -1);
         for (std::size_t i = 0; i < route.wires.size(); i += 2)
             result.rippedWireEdges += route.wires[i + 1];
